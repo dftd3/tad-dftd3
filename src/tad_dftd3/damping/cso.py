@@ -61,7 +61,7 @@ class CSOTwoBody(TwoBodyDamping):
 
     def __call__(self, pairs: PairData, param: DampingParam) -> Tensor:
         r = pairs.distances
-        r0 = pairs.qq.sqrt()
+        r0 = pairs.rdamp
 
         # 1 / (1 + exp(r - a2 r0)), without the overflow of the exponential
         sigmoid = torch.sigmoid(self.value(param, "a2") * r0 - r)

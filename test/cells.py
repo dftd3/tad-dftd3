@@ -29,7 +29,14 @@ from tad_mctc import Structure
 from tad_mctc.data.structures import get_structure
 from tad_mctc.typing import DD, Tensor
 
-__all__ = ["TRICLINIC", "cells", "param", "param_on", "random_cell"]
+__all__ = [
+    "TRICLINIC",
+    "cells",
+    "param",
+    "param_atm_on",
+    "param_on",
+    "random_cell",
+]
 
 
 param: dict[str, Tensor | float] = {
@@ -46,6 +53,11 @@ def param_on(dd: DD) -> dict[str, Tensor | float]:
     return {
         k: v.to(**dd) if isinstance(v, Tensor) else v for k, v in param.items()
     }
+
+
+def param_atm_on(dd: DD) -> dict[str, Tensor | float]:
+    """:func:`param_on`, with the three-body term (``s9 = 1``)."""
+    return {**param_on(dd), "s9": torch.tensor(1.0, **dd)}
 
 
 TRICLINIC = torch.tensor(

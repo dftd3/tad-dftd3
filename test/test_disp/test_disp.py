@@ -16,6 +16,8 @@
 Test calculation of two-body and three-body dispersion terms.
 """
 
+from typing import Any, cast
+
 import pytest
 import torch
 from tad_mctc import Structure
@@ -131,33 +133,15 @@ def test_keyword_only() -> None:
     r4r2 = data.R4R2(dtype=torch.float)
     rvdw = radii.VDW_PAIRWISE(dtype=torch.float)
 
+    # The calls are wrong on purpose, so they are not type-checked.
     with pytest.raises(TypeError, match="positional"):
-        disp.dispersion(  # type: ignore[call-arg]
-            structure,
-            param,
-            c6,
-            rvdw,  # type: ignore[arg-type]
-            None,
-        )
+        cast(Any, disp.dispersion)(structure, param, c6, rvdw, None)
     with pytest.raises(TypeError, match="positional"):
-        disp.dispersion2(  # type: ignore[call-arg]
-            structure,
-            param,
-            c6,
-            r4r2,  # type: ignore[arg-type]
-            None,
-            50.0,  # type: ignore[arg-type]
-        )
+        cast(Any, disp.dispersion2)(structure, param, c6, r4r2, None, 50.0)
     with pytest.raises(TypeError, match="positional"):
-        disp.dispersion3(  # type: ignore[call-arg]
-            structure,
-            param,
-            c6,
-            rvdw,  # type: ignore[arg-type]
-            50.0,  # type: ignore[arg-type]
-        )
+        cast(Any, disp.dispersion3)(structure, param, c6, rvdw, 50.0)
     with pytest.raises(TypeError, match="positional"):
-        damping.dispersion_atm(structure, c6, DampingParam(), rvdw)  # type: ignore[call-arg,arg-type]
+        cast(Any, damping.dispersion_atm)(structure, c6, DampingParam(), rvdw)
 
 
 def test_float_s9() -> None:

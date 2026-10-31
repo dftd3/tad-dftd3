@@ -37,6 +37,7 @@ from tad_dftd3.damping import as_damping_param
 from tad_dftd3.param import get_functional_params
 
 from ..conftest import DEVICE
+from ..utils import c6_of
 
 DD: DDict = {"dtype": torch.double, "device": DEVICE}
 
@@ -156,7 +157,7 @@ def test_tensor_s9_zero_derivative() -> None:
     energy = dftd3(structure, param.replace(s9=s9)).sum()
     (grad,) = torch.autograd.grad(energy, s9)
 
-    c6 = D3Model().c6(structure)
+    c6 = c6_of(structure).dense()
     e3 = disp.dispersion3(structure, param.replace(s9=1.0), c6).sum()
     assert e3 != 0.0
     assert pytest.approx(e3.item(), abs=1e-14, rel=1e-12) == grad.item()

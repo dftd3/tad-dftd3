@@ -22,9 +22,61 @@ import pytest
 import torch
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
+from tad_mctc.neighbor.images import PeriodicShifts, build_periodic_shifts
+from tad_mctc.neighbor.list import NeighborList
 from tad_mctc.typing import DD, Tensor
 
-__all__ = ["approx_ref", "load_sample", "load_structure", "ref_tol"]
+from tad_dftd3 import Cutoff, D3Model
+from tad_dftd3.model import AtomicC6
+from tad_dftd3.pairs import DensePairs, Pairs, SparsePairs
+
+__all__ = [
+    "approx_ref",
+    "c6_of",
+    "dense_from",
+    "load_sample",
+    "load_structure",
+    "pairs_for",
+    "ref_tol",
+    "shifts_of",
+]
+
+
+def pairs_for(
+    structure: Structure, cutoff: Cutoff, sparse: bool, three_body: bool = False
+) -> Pairs:
+    """Sparse pairs built for `structure`, or dense ones whose shifts the
+    model builds on each call."""
+    if sparse:
+        return SparsePairs.build(structure, cutoff, three_body=three_body)
+    return DensePairs()
+
+
+def dense_from(shifts: PeriodicShifts) -> DensePairs:
+    """Dense pairs with one shift table for every term."""
+    return DensePairs(cn=shifts, disp2=shifts, disp3=shifts)
+
+
+def shifts_of(cell: Structure, cutoff: float) -> PeriodicShifts:
+    """The periodic image shifts of `cell` within `cutoff`, which a dense
+    term of a cell needs (it never builds them itself)."""
+    assert cell.lattice is not None and cell.periodic is not None
+    return build_periodic_shifts(cell.lattice, cell.periodic, cutoff)
+
+
+def c6_of(
+    structure: Structure,
+    cutoff: Cutoff = Cutoff(),
+    pairs: PeriodicShifts | NeighborList | None = None,
+) -> AtomicC6:
+    """
+    Atomic C6 coefficients of `structure`, factored per atom, through the
+    steps of :class:`~tad_dftd3.disp.D3Model` (environment, weights,
+    coefficients); ``.dense()`` is the matrix.
+    """
+    d3 = D3Model(cutoff=cutoff)
+    weights = d3.weights(structure, d3.environment(structure, pairs))
+    return d3.coefficients(structure, weights)
 
 
 def load_structure(collection: str, record: str, dd: DD) -> Structure:

@@ -22,42 +22,27 @@ from __future__ import annotations
 import pytest
 import torch
 from tad_mctc import Structure
-from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.neighbor.images import PeriodicShifts, build_periodic_shifts
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Callable, Tensor
 
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import DensePairs
 
 from ..cells import cells, param, random_cell
 from ..conftest import DEVICE, compile_test
 
 pytestmark = pytest.mark.usefixtures("reset_dynamo")
 
-requires_compiled_transforms = pytest.mark.skipif(
-    __tversion__ < (2, 5, 0),
-    reason="`torch.compile` of `torch.func` transforms needs PyTorch 2.5.0.",
-)
-
-requires_compiled_jacfwd = pytest.mark.skipif(
-    __tversion__ < (2, 6, 0),
-    reason="`torch.compile` of `jacfwd` needs PyTorch 2.6.0 (2.5 fails in "
-    "`_jvp_treespec_compare` and on `push_jvp` arguments).",
-)
-
 tol = 1e-10
 
 cutoff = Cutoff(cn=10.0, disp2=12.0)
 
 
-def _shifts(structure: Structure) -> PeriodicShifts:
-    """Shifts for both cutoffs, built beforehand as compilation needs."""
-    assert structure.lattice is not None and structure.periodic is not None
-    return build_periodic_shifts(
-        structure.lattice, structure.periodic, max(cutoff.cn, cutoff.disp2)
-    )
+def _pairs(structure: Structure) -> DensePairs:
+    """The shifts of the terms, built beforehand as compilation needs."""
+    return DensePairs.build(structure, cutoff, three_body=False)
 
 
 def _batch() -> Structure:
@@ -86,11 +71,11 @@ def test_fullgraph(s9: float | None) -> None:
     function, as a `Structure`, also when one is replaced.
     """
     structure = cells["periodic_triclinic"].to(DEVICE)
-    shifts = _shifts(structure)
+    pairs = _pairs(structure)
     par = {**param} if s9 is None else {**param, "s9": s9}
 
     def energy(s: Structure) -> Tensor:
-        return dftd3(s, par, shifts=shifts, cutoff=cutoff)
+        return dftd3(s, par, pairs=pairs, cutoff=cutoff)
 
     compiled = compile_test(energy, fullgraph=True)
     moved = structure.replace(positions=structure.positions + 0.1)
@@ -102,10 +87,10 @@ def test_fullgraph(s9: float | None) -> None:
 def test_fullgraph_batch() -> None:
     """A padded batch of cells of different shape and periodicity."""
     batch = _batch()
-    shifts = _shifts(batch)
+    pairs = _pairs(batch)
 
     def energy(s: Structure) -> Tensor:
-        return dftd3(s, param, shifts=shifts, cutoff=cutoff)
+        return dftd3(s, param, pairs=pairs, cutoff=cutoff)
 
     ref = energy(batch)
     out = compile_test(energy, fullgraph=True)(batch)
@@ -117,12 +102,12 @@ def test_fullgraph_batch() -> None:
 def test_fullgraph_autograd() -> None:
     """Gradients by `backward` through the compiled graph."""
     structure = cells["urea"].to(DEVICE)
-    shifts = _shifts(structure)
+    pairs = _pairs(structure)
     assert structure.lattice is not None
 
     def energy(p: Tensor, lat: Tensor) -> Tensor:
         cell = structure.replace(positions=p, lattice=lat)
-        return dftd3(cell, param, shifts=shifts, cutoff=cutoff).sum()
+        return dftd3(cell, param, pairs=pairs, cutoff=cutoff).sum()
 
     def gradients(fn: Callable[..., Tensor]) -> tuple[Tensor, ...]:
         assert structure.lattice is not None
@@ -138,12 +123,11 @@ def test_fullgraph_autograd() -> None:
 
 
 @requires_compile
-@requires_compiled_transforms
 @pytest.mark.parametrize(
     "transform",
     [
         "vmap(jacrev)",
-        pytest.param("jacfwd(vmap)", marks=requires_compiled_jacfwd),
+        "jacfwd(vmap)",
     ],
 )
 def test_fullgraph_vmap_jac(transform: str) -> None:
@@ -158,13 +142,13 @@ def test_fullgraph_vmap_jac(transform: str) -> None:
     ``(a @ b).sum()``.
     """
     batch = _batch()
-    shifts = _shifts(batch)
+    pairs = _pairs(batch)
     numbers, periodic = batch.numbers, batch.periodic
     assert batch.lattice is not None and periodic is not None
 
     def energy(n: Tensor, p: Tensor, lat: Tensor, per: Tensor) -> Tensor:
         cell = Structure(numbers=n, positions=p, lattice=lat, periodic=per)
-        return dftd3(cell, param, shifts=shifts, cutoff=cutoff).sum()
+        return dftd3(cell, param, pairs=pairs, cutoff=cutoff).sum()
 
     def total(p: Tensor, lat: Tensor) -> Tensor:
         return torch.func.vmap(energy)(numbers, p, lat, periodic).sum()
@@ -185,16 +169,14 @@ def test_fullgraph_vmap_jac(transform: str) -> None:
 
 
 @requires_compile
-@requires_compiled_transforms
-@requires_compiled_jacfwd
 def test_fullgraph_hessian() -> None:
     """Compiled forward-over-reverse Hessian with respect to the lattice."""
     structure = cells["periodic_triclinic"].to(DEVICE)
-    shifts = _shifts(structure)
+    pairs = _pairs(structure)
 
     def energy(lat: Tensor) -> Tensor:
         cell = structure.replace(lattice=lat)
-        return dftd3(cell, param, shifts=shifts, cutoff=cutoff).sum()
+        return dftd3(cell, param, pairs=pairs, cutoff=cutoff).sum()
 
     hessian = torch.func.jacfwd(torch.func.jacrev(energy))
     ref = hessian(structure.lattice)

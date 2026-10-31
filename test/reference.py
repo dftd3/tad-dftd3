@@ -116,8 +116,11 @@ def _build_damping_param(
     metadata of ``get_functional_params(..., keep_meta=True)``.
 
     A missing ``"s9"`` is treated as ``0.0`` (no ATM term), matching
-    ``dftd3()`` itself, which only adds the three-body term when
-    ``"s9" in param and param["s9"] != 0.0``.
+    ``dftd3()`` itself, which adds the three-body term when ``s9`` is set
+    and not the Python number zero (``disp.default_damping``); s-dftd3
+    gives the same energy for ``s9 = 0.0``. Parameters without a default in
+    the damping (``s8``, ``a1`` and ``a2`` of the rational damping) must be
+    in `param`, as in tad-dftd3, which raises for them.
     """
 
     def value(key: str, default: float) -> float:
@@ -135,9 +138,9 @@ def _build_damping_param(
     if variant == "rational":
         return dftd3_interface.RationalDampingParam(
             s6=s6,
-            s8=value("s8", defaults.S8),
-            a1=value("a1", defaults.A1),
-            a2=value("a2", defaults.A2),
+            s8=need("s8"),
+            a1=need("a1"),
+            a2=need("a2"),
             s9=s9,
             alp=alp,
         )

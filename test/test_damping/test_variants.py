@@ -44,6 +44,7 @@ from tad_dftd3.damping import (
     ZTwoBody,
     damping_from_name,
 )
+from tad_dftd3.pairs import DensePairs, SparsePairs
 
 from ..cells import cells
 from ..conftest import DEVICE, compile_test
@@ -210,8 +211,9 @@ def test_sparse_matches_dense(variant: str, kind: str) -> None:
     }[kind]
     cut = Cutoff() if kind != "cell" else cutoff
 
-    dense = dftd3(structure, param, cutoff=cut)
-    sparse = dftd3(structure, param, cutoff=cut, sparse=True)
+    pairs = SparsePairs.build(structure, cut)
+    dense = dftd3(structure, param, cutoff=cut, pairs=DensePairs())
+    sparse = dftd3(structure, param, cutoff=cut, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=1e-10, rel=0) == sparse.cpu()
 
 
@@ -284,7 +286,8 @@ def test_jacrev_jacfwd(variant: str) -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("variant", NAMES)
+# BJM is the class of BJ, with other values: the same graph
+@pytest.mark.parametrize("variant", [v for v in NAMES if v != "bjm"])
 def test_compile_fullgraph(variant: str) -> None:
     param = make_param(variant)
     structure = load_structure("mb16_43", "SiH4", DD64)

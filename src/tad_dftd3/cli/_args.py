@@ -110,8 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
             "How the pairs of every term are enumerated: 'dense' evaluates "
             "all atom pairs (and triples), masked at each term's cutoff, "
             "for a cell with every periodic image; 'sparse' builds a padded "
-            "neighbour list per term first, in one shared search. Defaults "
-            "to 'sparse'."
+            "neighbour list per term first, in one shared search, and the "
+            "triples of the three-body term from its list. Defaults to "
+            "'sparse'."
         ),
     )
     parser.add_argument(
@@ -119,7 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="nlist_only",
         action="store_true",
         help=(
-            "Only build the neighbour lists and print a summary of them, "
+            "Only build the neighbour lists (and the triples of the "
+            "three-body term) and print a summary of the lists, "
             "skipping the energy. Incompatible with '--neighbor dense', "
             "which builds no list."
         ),
@@ -143,9 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Compile every step with torch.compile(fullgraph=True), in a "
             "first, timed warm-up run (seconds, once per structure size), "
-            "and report the compiled run. Pays off for large systems. The "
-            "sparse three-body term is then evaluated over its triples, "
-            "enumerated beforehand. Incompatible with '--mode recompute'."
+            "and report the compiled run. Pays off for large systems. "
+            "Incompatible with '--mode recompute', "
+            "and, for a periodic cell with a three-body term, with "
+            "'--neighbor dense'."
         ),
     )
     parser.add_argument(

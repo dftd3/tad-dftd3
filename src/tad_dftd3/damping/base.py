@@ -230,8 +230,7 @@ class ThreeBodyDamping(_Damping):
     Damping of the three-body term. A subclass implements ``__call__``,
     reading each parameter with :meth:`value`, and declares its `defaults`.
     The geometry of the term is evaluated by the functions of
-    :mod:`tad_dftd3.damping.atm` and :mod:`tad_dftd3.sparse`, which call the
-    damping for every triple.
+    :mod:`tad_dftd3.threebody`, which call the damping for every triple.
     """
 
     def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:

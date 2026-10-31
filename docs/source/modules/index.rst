@@ -14,4 +14,8 @@ The following modules are contained with `tad-dftd3`.
    disp
    model
    ncoord/index
+   pairs
+   pairvalues
    reference
+   threebody
+   twobody

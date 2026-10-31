@@ -29,15 +29,17 @@ import torch
 from tad_mctc import Structure
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.neighbor import pair_distance_squared
-from tad_mctc.neighbor.list import build_neighborlist, build_neighborlists
+from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import Pairs, SparsePairs
 
 from ..cells import TRICLINIC, cells, param_on, random_cell
 from ..conftest import DEVICE
 from ..reference import reference_gradient
+from ..utils import pairs_for
 
 cutoff = Cutoff(cn=15.0, disp2=20.0)
 
@@ -56,16 +58,17 @@ def _strained(structure: Structure, strain: Tensor) -> Structure:
 
 
 def _energy(
-    structure: Structure, strain: Tensor, sparse: bool, **kwargs: object
+    structure: Structure,
+    strain: Tensor,
+    sparse: bool,
+    pairs: Pairs | None = None,
 ) -> Tensor:
-    """Total energy of the strained `structure`, per system."""
-    energy = dftd3(
-        _strained(structure, strain),
-        param_on(DD64),
-        cutoff=cutoff,
-        sparse=sparse,
-        **kwargs,  # type: ignore[arg-type]
-    )
+    """Total energy of the strained `structure`, per system, over `pairs`,
+    or over pairs built for it, sparse or dense."""
+    strained = _strained(structure, strain)
+    if pairs is None:
+        pairs = pairs_for(strained, cutoff, sparse)
+    energy = dftd3(strained, param_on(DD64), cutoff=cutoff, pairs=pairs)
     return energy.sum(-1)
 
 
@@ -182,9 +185,7 @@ def test_list_with_skin_under_finite_strain(name: str) -> None:
     the skin is for.
     """
     structure = cells[name].to(DEVICE)
-    nbl_cn, nbl_disp2 = build_neighborlists(
-        structure, (cutoff.cn, cutoff.disp2), skin=1.0
-    )
+    pairs = SparsePairs.build(structure, cutoff, three_body=False, skin=1.0)
 
     gen = torch.Generator().manual_seed(3)
     strain = 5e-3 * torch.randn(
@@ -193,9 +194,7 @@ def test_list_with_skin_under_finite_strain(name: str) -> None:
     strain = strain.to(DEVICE)
 
     dense = _energy(structure, strain, sparse=False)
-    listed = _energy(
-        structure, strain, sparse=False, nbl_cn=nbl_cn, nbl_disp2=nbl_disp2
-    )
+    listed = _energy(structure, strain, sparse=True, pairs=pairs)
 
     assert pytest.approx(dense.cpu(), abs=1e-12, rel=0) == listed.cpu()
 

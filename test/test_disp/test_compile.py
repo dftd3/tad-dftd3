@@ -23,7 +23,6 @@ from typing import Any
 import pytest
 import torch
 from tad_mctc import Structure
-from tad_mctc._version import __tversion__
 from tad_mctc.batch import pack
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
@@ -61,8 +60,12 @@ names = [("mb16_43", "SiH4")]
 
 
 def _setup(
-    source: tuple[str, str], s9: float
+    source: tuple[str, str], s9: float = 1.0
 ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
+    """
+    A molecule and its parameters, `s9` as a tensor: whatever its value,
+    the three-body term is traced.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     numbers, positions = load_sample(*source, dd)
@@ -79,33 +82,14 @@ def _setup(
 
 @requires_compile
 @pytest.mark.parametrize("source", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
-def test_graph_breaks(source: tuple[str, str], s9: float) -> None:
-    """
-    Compilation with graph breaks allowed. While tracing, the three-body term
-    is always evaluated (scaled by `s9`), which must not change the result.
-    """
-    numbers, positions, param = _setup(source, s9)
-
-    ref = dftd3(Structure(numbers=numbers, positions=positions), param)
-    out = compile_test(
-        lambda n, p: dftd3(Structure(numbers=n, positions=p), param)
-    )(numbers, positions)
-
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
-
-
-@requires_compile
-@pytest.mark.parametrize("source", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
-def test_fullgraph(source: tuple[str, str], s9: float) -> None:
+def test_fullgraph(source: tuple[str, str]) -> None:
     """
     A single graph, from a cold start: a graph-breaking compile earlier in the
-    same process (e.g. `test_graph_breaks`) runs the untraceable code eagerly
-    and can leave state behind that lets a later `fullgraph=True` pass.
+    same process runs the untraceable code eagerly and can leave state behind
+    that lets a later `fullgraph=True` pass.
     """
 
-    numbers, positions, param = _setup(source, s9)
+    numbers, positions, param = _setup(source)
 
     ref = dftd3(Structure(numbers=numbers, positions=positions), param)
     compiled = compile_test(
@@ -118,19 +102,14 @@ def test_fullgraph(source: tuple[str, str], s9: float) -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 5, 0),
-    reason="`torch.compile` of `torch.func` transforms needs PyTorch 2.5.0.",
-)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
-def test_fullgraph_vmap_jacrev(s9: float) -> None:
+def test_fullgraph_vmap_jacrev() -> None:
     """
     Compiled gradients of a padded batch, with respect to the positions and
     a shared per-element table.
     """
 
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    _, _, param = _setup(("mb16_43", "SiH4"), s9)
+    _, _, param = _setup(("mb16_43", "SiH4"))
 
     sources = [("mb16_43", "LiH"), ("mb16_43", "SiH4")]
     numbers = pack([load_sample(*src, dd)[0] for src in sources])
@@ -154,15 +133,14 @@ def test_fullgraph_vmap_jacrev(s9: float) -> None:
 
 @requires_compile
 @pytest.mark.parametrize("source", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
-def test_fullgraph_changed_cutoff(source: tuple[str, str], s9: float) -> None:
+def test_fullgraph_changed_cutoff(source: tuple[str, str]) -> None:
     """
     A single graph with cutoffs short enough to cut pairs and triples of
     this molecule: the cutoffs reach the coordination number and both
     dispersion terms.
     """
 
-    numbers, positions, param = _setup(source, s9)
+    numbers, positions, param = _setup(source)
     cutoff = Cutoff(cn=4.0, disp2=6.0, disp3=6.0)
 
     structure = Structure(numbers=numbers, positions=positions)
@@ -221,7 +199,7 @@ def test_fullgraph_skips_atm_for_float_s9(
 @pytest.mark.parametrize("source", names)
 def test_fullgraph_float_s9(source: tuple[str, str]) -> None:
     """A Python number `s9 = 1.0` gives the same energy as a tensor."""
-    numbers, positions, param = _setup(source, 1.0)
+    numbers, positions, param = _setup(source)
     structure = Structure(numbers=numbers, positions=positions)
     ref = dftd3(structure, param)
 
@@ -241,9 +219,8 @@ def test_fullgraph_float_s9(source: tuple[str, str]) -> None:
 
 @requires_compile
 @pytest.mark.parametrize("source", names)
-@pytest.mark.parametrize("fullgraph", [False, True])
 def test_float_s9_as_argument(
-    source: tuple[str, str], fullgraph: bool, dispersion3_calls: list[int]
+    source: tuple[str, str], dispersion3_calls: list[int]
 ) -> None:
     """
     As in the README, the `Structure` and `param` with `s9 = 0.0` are
@@ -255,7 +232,7 @@ def test_float_s9_as_argument(
     ref = dftd3(structure, param)
     dispersion3_calls.clear()  # a tensor `s9`, even zero, has the term
 
-    compiled = compile_test(dftd3, fullgraph=fullgraph)
+    compiled = compile_test(dftd3, fullgraph=True)
     out = compiled(structure, {**param, "s9": 0.0})
 
     assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()

@@ -20,5 +20,5 @@ channels:
 dependencies:
   - numpy
   - python>=3.10
-  - pytorch>=2.4.0,<3
+  - pytorch>=2.6.0,<3
   - tad-mctc==0.9.0

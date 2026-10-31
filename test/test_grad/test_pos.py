@@ -152,7 +152,7 @@ def test_gradgradcheck_batch(
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source", sample_list)
 def test_autograd(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with reference values from tblite."""
+    """Compare with s-dftd3."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     numbers, positions = load_sample(*source, dd)
@@ -182,7 +182,7 @@ def test_autograd(dtype: torch.dtype, source: tuple[str, str]) -> None:
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source", sample_list)
 def test_backward(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with reference values from tblite."""
+    """Compare with s-dftd3."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     numbers, positions = load_sample(*source, dd)
@@ -221,7 +221,7 @@ def test_backward(dtype: torch.dtype, source: tuple[str, str]) -> None:
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source", sample_list)
 def test_functorch(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with reference values from tblite."""
+    """Compare with s-dftd3."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     numbers, positions = load_sample(*source, dd)

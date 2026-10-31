@@ -30,18 +30,16 @@ from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import Cutoff, D3Model, Damping, DampingParam, dftd3
-from tad_dftd3.damping import (
-    RationalTwoBody,
-    TripleData,
-    ZeroThreeBodyD3,
+from tad_dftd3.damping import RationalTwoBody, TripleData, ZeroThreeBodyD3
+from tad_dftd3.threebody import (
     dispersion_atm,
     dispersion_atm_periodic,
+    dispersion_atm_sparse,
 )
-from tad_dftd3.sparse import dispersion_atm_sparse
 
 from ..cells import cells
 from ..conftest import DEVICE
-from ..utils import load_structure
+from ..utils import c6_of, load_structure, shifts_of
 
 DD64: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -71,7 +69,7 @@ def cell() -> Structure:
 
 
 def _c6(structure: Structure) -> Tensor:
-    return D3Model(cutoff=cutoff).c6(structure)
+    return c6_of(structure, cutoff).dense()
 
 
 def test_dense_molecule() -> None:
@@ -90,9 +88,12 @@ def test_dense_cell() -> None:
     """The evaluation of a cell over its images calls the damping."""
     structure = cell()
     c6 = _c6(structure)
-    ref = dispersion_atm_periodic(structure, c6, param, cutoff=cutoff.disp3)
+    shifts = shifts_of(structure, cutoff.disp3)
+    ref = dispersion_atm_periodic(
+        structure, c6, param, shifts, cutoff=cutoff.disp3
+    )
     out = dispersion_atm_periodic(
-        structure, c6, param, damping=Doubled(), cutoff=cutoff.disp3
+        structure, c6, param, shifts, damping=Doubled(), cutoff=cutoff.disp3
     )
     assert ref.abs().sum() > 0.0
     assert pytest.approx(2.0 * ref.cpu(), abs=1e-14, rel=1e-12) == out.cpu()

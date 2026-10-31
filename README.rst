@@ -95,7 +95,7 @@ The following dependencies are required
 Compatibility
 ~~~~~~~~~~~~~
 
-Python 3.10 or newer and PyTorch 2.4 or newer are required.
+Python 3.10 or newer and PyTorch 2.6 or newer are required.
 Older releases are not supported.
 
 .. list-table::
@@ -108,18 +108,6 @@ Older releases are not supported.
      - 3.12
      - 3.13
      - 3.14
-   * - 2.4.1
-     - ✔️
-     - ✔️
-     - ✅
-     - ❌
-     - ❌
-   * - 2.5.1
-     - ✔️
-     - ✔️
-     - ✅
-     - ❌
-     - ❌
    * - 2.6.0
      - ✔️
      - ✔️
@@ -168,7 +156,7 @@ Older releases are not supported.
      - ✔️
      - ✔️
      - ✅
-   * - 2.14.0
+   * - 2.14.1
      - ✅
      - ✅
      - ✅
@@ -177,7 +165,7 @@ Older releases are not supported.
 
 Legend: ✅ tested in CI; ✔️ supported, but not tested in CI (should still work); ❌ not supported.
 Only the latest bug fix version is listed, but all preceding bug fix versions of the same minor release are supported.
-For example, while 2.4.1 appears in the table, 2.4.0 is supported as well.
+For example, while 2.7.1 appears in the table, 2.7.0 is supported as well.
 
 ``torch.compile`` supports Python 3.14 only from PyTorch 2.10 on; with older PyTorch releases, use Python 3.13 or older for compilation.
 
@@ -238,7 +226,7 @@ Element parameters
 
 The covalent radii, the van der Waals radii and the r⁴/r² expectation
 values are element constants. Wherever they can be passed (``dftd3``,
-``D3Model``, the functions of ``disp``, ``damping.atm`` and ``sparse``), they
+``D3Model``, the functions of ``disp``, ``twobody`` and ``threebody``), they
 are **per-element tables** indexed by
 atomic number, with entry 0 as the dummy. Each table must have the shape
 of its default:
@@ -323,123 +311,110 @@ lie inside the cell. Forces and the stress follow from one backward pass:
     virial = positions.mT @ grad_pos + lattice.mT @ grad_lat
     stress = virial / torch.linalg.det(lattice)
 
-Which images lie within a cutoff depends on the values of the lattice, so by
-default the image shifts are built anew on each call. Under ``torch.compile``
+How the pairs of each term are enumerated within its cutoff is a
+``d3.pairs.Pairs``, dense or sparse for all terms alike. Which pairs lie within
+a cutoff depends on the values of the positions and the lattice, so by default
+the pairs are built anew on each call: sparse (neighbour lists, see
+`Neighbour lists`_) for a cell, dense for a molecule. Under ``torch.compile``
 (``fullgraph=True``), ``vmap`` over cells, or ``jacrev``/``jacfwd`` with
-respect to the lattice, build them once beforehand, at the larger of the
-coordination-number and two-body cutoffs, and pass them as ``shifts``:
+respect to the lattice, build them once beforehand and pass them as ``pairs``.
+``DensePairs.build`` builds one table of periodic image shifts per term, each
+at its own cutoff, as s-dftd3 builds its lattice points:
 
 .. code:: python
 
-    from tad_mctc.neighbor.images import build_periodic_shifts
-
     cutoff = d3.Cutoff()
-    shifts = build_periodic_shifts(
-        structure.lattice.detach(), structure.periodic, max(cutoff.cn, cutoff.disp2)
-    )
+    pairs = d3.pairs.DensePairs.build(structure, cutoff)
 
     def total(pos, lat):
         cell = structure.replace(positions=pos, lattice=lat)
-        return d3.dftd3(cell, param, shifts=shifts).sum()
+        return d3.dftd3(cell, param, cutoff=cutoff, pairs=pairs).sum()
 
     compiled = torch.compile(total, fullgraph=True)
     grad_lat = torch.func.jacrev(total, argnums=1)(positions, lattice)
 
-For a batch of cells, build one table from the stacked lattices; it covers
-every cell of the batch. Under ``vmap`` over a batched ``Structure``, every
-field is split per system, so give each system its own lattice and periodic
-mask (e.g. ``lattice.expand(nbatch, 3, 3)``), not one shared by the batch,
-which fails with an ``IndexError``. Whether a table covers the lattice is only checked in
-eager mode, not under ``torch.compile``, ``vmap`` or ``jacrev``, where a table
-built for a larger cell silently misses images. If the cell shrinks (cell
-relaxation, NPT), rebuild the table, or call
-``shifts.check_compatible(structure, cutoff)`` once eagerly beforehand.
+For a batch of cells, the tables are built from the stacked lattices; they
+cover every cell of the batch. Under ``vmap`` over a batched ``Structure``,
+every field is split per system, so give each system its own lattice and
+periodic mask (e.g. ``lattice.expand(nbatch, 3, 3)``), not one shared by the
+batch, which fails with an ``IndexError``. Whether a table covers the lattice
+is only checked in eager mode, not under ``torch.compile``, ``vmap`` or
+``jacrev``, where a table built for a larger cell silently misses images. If
+the cell shrinks (cell relaxation, NPT), rebuild the pairs.
 
-By default the evaluation is dense: every atom is paired with every image of
-every atom, which takes memory proportional to ``n_atoms**2 * n_images``. For
-larger systems, use neighbour lists (see `Neighbour lists`_). The three-body
-term of a cell sums, as in s-dftd3, over the triples of an atom of the cell
-with two atoms or images within ``Cutoff.disp3`` of it. Its dense evaluation
-takes ``n_images**2`` triples per atom, which is large for a small cell at the
-default cutoff of 40 Bohr: pass a smaller ``Cutoff.disp3``, or an
-``nbl_disp3``. A shift table passed as ``shifts`` must cover the cutoff of
-every term that has no neighbour list, so also ``Cutoff.disp3`` if the
-three-body term is used.
+Densely, every atom is paired with every image of every atom, which takes
+memory proportional to ``n_atoms**2 * n_images``. The three-body term of a
+cell sums, as in s-dftd3, over the triples of an atom of the cell with two
+atoms or images within ``Cutoff.disp3`` of it. Its dense evaluation takes
+``n_images**2`` triples per atom, which is large for a small cell at the
+default cutoff of 40 Bohr, and loops over the atoms of the cell in Python.
 
 
 Neighbour lists
 ---------------
 
 The coordination number, the two-body and the three-body energy can be summed
-over a padded, pre-built neighbour list (:class:`tad_mctc.neighbor.list.NeighborList`)
-instead of all pairs. The memory then grows linearly with the number of atoms
-(for a fixed cutoff), for molecules, batches and periodic cells alike, and the
-energy and its derivatives to any order are those of the dense evaluation:
+over padded neighbour lists (``tad_mctc.neighbor.list.NeighborList``) instead
+of all pairs: ``d3.pairs.SparsePairs``. The memory then grows linearly with
+the number of atoms (for a fixed cutoff), for molecules, batches and periodic
+cells alike, and the energy and its derivatives to any order are those of the
+dense evaluation:
 
 .. code-block:: python
 
-    energy = d3.dftd3(structure, param, sparse=True)
+    pairs = d3.pairs.SparsePairs.build(structure, d3.Cutoff())
+    energy = d3.dftd3(structure, param, pairs=pairs)
 
-``sparse=True`` builds one list per cutoff eagerly, with a single shared
-search: of the coordination number, the two-body term and, if the damping has
-one, the three-body term. The triples of the last grow as the sixth power of
-its cutoff, so for a large system a ``disp3`` below the default of 40 Bohr may
-be needed (the dense three-body term of a molecule takes memory cubic in the
-number of atoms, whatever the cutoff). To reuse the lists, e.g. over the steps
-of a molecular dynamics, build them once with ``build_neighborlists`` and pass
-them as ``nbl_cn``, ``nbl_disp2`` and ``nbl_disp3``. A list built at a larger
-cutoff, or with a ``skin``, gives the same energy, as long as the atoms have
-not moved too far for the skin: rebuild the lists when ``stale`` says so.
-The three-body term runs over the triangles of its list, each holding its
-three sides as pairs of the list; built once with the list
-(``d3.sparse.TripleList``) and passed in its place, they are reused as well,
-which in a molecular dynamics of 3000 atoms took half the time per step of
-building them on each call:
+``SparsePairs.build`` builds one list per term at its own cutoff, with a
+single shared search, and for the three-body term the triangles of its list
+(``three_body=False`` skips them, for a damping without one). The triples
+grow as the sixth power of the cutoff of the three-body term, so for a large
+system a ``disp3`` below the default of 40 Bohr may be needed (the dense
+three-body term of a molecule takes memory cubic in the number of atoms,
+whatever the cutoff). To reuse the pairs, e.g. over the steps of a molecular
+dynamics, build them with a ``skin`` and rebuild them when ``stale`` says so:
+they give the same energy as long as no atom has moved by more than half the
+skin, and nothing else checks that. Reusing the triangles took half the time
+per step, in a molecular dynamics of 3000 atoms, of building them on each
+call:
 
 .. code-block:: python
-
-    from tad_mctc.neighbor.list import build_neighborlists
 
     cutoff = d3.Cutoff()
-    cutoffs = (cutoff.cn, cutoff.disp2, cutoff.disp3)
+    pairs = d3.pairs.SparsePairs.build(structure, cutoff, skin=1.0)
 
-
-    def build(structure):
-        nbl_cn, nbl_disp2, nbl_disp3 = build_neighborlists(
-            structure, cutoffs, skin=1.0
-        )
-        triples = d3.sparse.TripleList.from_neighborlist(nbl_disp3)
-        return dict(nbl_cn=nbl_cn, nbl_disp2=nbl_disp2, nbl_disp3=triples)
-
-
-    lists = build(structure)
-    energy = d3.dftd3(structure, param, cutoff=cutoff, **lists)
-
-    # later, after the atoms have moved
-    if lists["nbl_cn"].stale(structure):
-        lists = build(structure)
+    for step in trajectory:
+        if pairs.stale(structure):
+            pairs = d3.pairs.SparsePairs.build(structure, cutoff, skin=1.0)
+        energy = d3.dftd3(structure, param, cutoff=cutoff, pairs=pairs)
 
 Under autograd, ``checkpoint=True`` recomputes each chunk of pairs and of
 triples in the backward pass instead of keeping it, and ``max_triples``
 bounds the triples of a chunk.
 
-A list given for a term (or built by ``sparse=True``) takes the place of
-``shifts`` for that term, so ``shifts`` and lists can be combined, e.g. lists
-for the pair terms and ``shifts`` for the dense three-body term of a cell. The
-single-term functions take one ``pairs`` argument instead, a
-``PeriodicShifts``, a ``NeighborList`` or ``None``. Over a list, pass the C6
-coefficients factored per atom (``d3.model.AtomicC6``): the ``(nat, nat)``
-matrix also works, but its gradient is built at full size for every chunk of
-pairs, which makes the backward pass cubic in the number of atoms:
+The single-term functions ``dispersion2`` and ``dispersion3`` take their own
+entry of the pairs (``pairs.disp2``, ``pairs.disp3``): a ``PeriodicShifts``, a
+``NeighborList``, for the three-body term also a ``TripleList``, or ``None``
+for a molecule. They never build the shifts of a cell themselves; build them
+with ``DensePairs.build``, or call ``dftd3``/``dispersion``, which do.
+Over a list, pass the C6 coefficients factored per atom
+(``d3.model.AtomicC6``): the ``(nat, nat)`` matrix also works, but its
+gradient is built at full size for every chunk of pairs, which makes the
+backward pass cubic in the number of atoms:
 
 .. code-block:: python
 
-    c6 = d3.disp.D3Model().factored_c6(structure, nbl_cn)
-    d3.disp.dispersion2(structure, param, c6, pairs=nbl_disp2)
+    model = d3.D3Model()
+    weights = model.weights(structure, model.environment(structure, pairs.cn))
+    c6 = model.coefficients(structure, weights)
+    d3.disp.dispersion2(structure, param, c6, pairs=pairs.disp2)
 
-The neighbour-list evaluation itself lives in ``tad_dftd3.sparse``
-(``dispersion2_sparse`` and ``dispersion_atm_sparse``), apart from the dense
-one in ``tad_dftd3.disp`` and ``tad_dftd3.damping.atm``.
+Every evaluation of a term lives with it: ``tad_dftd3.twobody`` holds the
+dense sum (reached through ``dispersion2``) and ``dispersion2_sparse``,
+``tad_dftd3.threebody``
+``dispersion_atm`` (molecule), ``dispersion_atm_periodic`` (cell) and
+``dispersion_atm_sparse``; ``dispersion2`` and ``dispersion3`` in
+``tad_dftd3.disp`` choose among them.
 
 
 Smooth cutoffs
@@ -491,20 +466,40 @@ Migrating from 0.7.0
       # now
       d3.dftd3(structure, param, r4r2_table=d3.data.R4R2())
 
+- **Weighting functions return log-weights.** ``model.gaussian_weight`` is
+  now ``model.gaussian_log_weight``, and a ``WeightingFunction`` returns the
+  *logarithm* of the unnormalized weight, which ``weight_references``
+  normalizes with a softmax (nothing underflows, in any precision). The type
+  is unchanged and the output is not checked, since a plain weight cannot be
+  told from a log-weight under ``torch.func``/``torch.compile``. A custom
+  function that still returns plain weights therefore gives nearly uniform
+  weights, and wrong C6, **without an error**. Return the logarithm instead.
+
+  .. code:: python
+
+      # 0.7.0
+      def weight(dcn, factor=4.0):
+          return torch.exp(-factor * dcn**2)
+      # now
+      def weight(dcn, factor=4.0):
+          return -factor * dcn**2
+
 - **Keyword-only arguments.** All arguments of ``dispersion``,
   ``dispersion2`` and ``dispersion3`` after ``c6``, and of
   ``damping.dispersion_atm`` after ``c6``, are keyword-only. ``dispersion``,
   ``dispersion2`` and ``dispersion3`` all take ``cutoff`` as a ``Cutoff``
   (``dispersion2`` uses its ``disp2`` and ``width2``, ``dispersion3`` its
   ``disp3`` and ``width3``); their ``width`` argument is gone. Only the
-  low-level kernels (``damping.dispersion_atm`` and friends,
-  ``sparse.dispersion2_sparse``) keep plain float ``cutoff`` and ``width``.
+  low-level kernels (``threebody.dispersion_atm`` and friends,
+  ``twobody.dispersion2_sparse``) keep plain float ``cutoff`` and ``width``.
 
   ``dispersion2`` and ``dispersion3`` take how their pairs are enumerated as
-  one ``pairs`` argument (``PeriodicShifts``, ``NeighborList`` or ``None``);
-  ``dftd3`` and ``dispersion`` keep ``shifts`` and one list per term
-  (``nbl_cn``, ``nbl_disp2``, ``nbl_disp3``). ``dispersion2`` takes a
-  ``TwoBodyDamping`` and ``dispersion3`` a ``ThreeBodyDamping``.
+  one ``pairs`` argument (``PeriodicShifts``, ``NeighborList`` or ``None``
+  for a molecule; a cell needs its shifts);
+  ``dftd3`` and ``dispersion`` take the pairs of all terms as one ``pairs``,
+  dense or sparse (``d3.pairs.DensePairs``, ``d3.pairs.SparsePairs``).
+  ``dispersion2`` takes a ``TwoBodyDamping`` and ``dispersion3`` a
+  ``ThreeBodyDamping``.
 
   .. code:: python
 
@@ -514,10 +509,11 @@ Migrating from 0.7.0
       cutoff = Cutoff(disp2=50.0, width2=5.0)
       d3.disp.dispersion2(structure, param, c6, cutoff=cutoff, pairs=nbl)
 
-- **Three-body functions.** ``damping.dispersion_atm`` no longer dispatches:
-  it is the dense term of a molecule only. A cell is
-  ``damping.dispersion_atm_periodic(structure, c6, param, shifts)``, a
-  neighbour list ``sparse.dispersion_atm_sparse(structure, c6, param, nbl)``;
+- **Three-body functions.** ``damping.dispersion_atm`` moved to
+  ``threebody.dispersion_atm`` (the old name still works) and no longer
+  dispatches: it is the dense term of a molecule only. A cell is
+  ``threebody.dispersion_atm_periodic(structure, c6, param, shifts)``, a
+  neighbour list ``threebody.dispersion_atm_sparse(structure, c6, param, nbl)``;
   ``max_triples`` and ``checkpoint`` are arguments of those two (and of
   ``dispersion3``). All three take the ``param`` and a ``damping`` (a
   ``ThreeBodyDamping``, ``ZeroThreeBodyD3()`` by default) instead of ``s9``,
@@ -532,7 +528,7 @@ Migrating from 0.7.0
       # before
       d3.damping.dispersion_atm(structure, c6, s9=1.0, alp=14.0)
       # now
-      d3.damping.dispersion_atm(structure, c6, d3.DampingParam(s9=1.0, alp=14.0))
+      d3.threebody.dispersion_atm(structure, c6, d3.DampingParam(s9=1.0, alp=14.0))
 
 - **Model object.** ``D3Model`` (a ``tad_mctc.tree.Node``, like
   ``ncoord.cn_d3``) holds the
@@ -541,13 +537,19 @@ Migrating from 0.7.0
   structure; it is called on one, single or batched. The damping is not part
   of the model. ``d3.dftd3(structure, param, **options)`` builds one from its
   keyword arguments. A tensor table is a pytree leaf, so it can be
-  differentiated or batched with ``torch.func``.
+  differentiated or batched with ``torch.func``. Its steps are methods, in
+  the order of s-dftd3's ``get_dispersion``: ``environment`` (the
+  coordination number), ``weights``, ``coefficients`` (the C6, factored per
+  atom), ``dispersion2`` and ``dispersion3``; ``terms`` runs them and returns
+  the two- and three-body energy, each step through an optional ``run``
+  (e.g. to time or compile the steps one by one).
 
   .. code:: python
 
       model = d3.D3Model(cutoff=d3.Cutoff(disp2=50.0))
       energy = model(structure, param)
-      c6 = model.c6(structure)
+      weights = model.weights(structure, model.environment(structure))
+      c6 = model.coefficients(structure, weights).dense()
       other = model.replace(r4r2_table=my_r4r2)
 
 - **Damping.** The damping of the two- and the three-body term are chosen

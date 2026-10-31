@@ -24,11 +24,12 @@ from tad_mctc import Structure
 from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.typing import Tensor
 
-from tad_dftd3 import damping, dftd3, disp
+from tad_dftd3 import damping, dftd3, disp, threebody
 from tad_dftd3.cutoff import Cutoff
 
 from ..cells import cells, param
 from ..conftest import DEVICE
+from ..utils import c6_of, dense_from, shifts_of
 
 cutoff = Cutoff(cn=10.0, disp2=12.0)
 
@@ -44,7 +45,7 @@ def test_shifts_without_lattice() -> None:
     shifts = build_periodic_shifts(lattice, periodic, cutoff.disp2)
 
     with pytest.raises(ValueError, match="lattice"):
-        dftd3(molecule, param, shifts=shifts)
+        dftd3(molecule, param, pairs=dense_from(shifts))
 
     with pytest.raises(ValueError, match="lattice"):
         disp.dispersion2(molecule, param, c6, pairs=shifts)
@@ -64,7 +65,7 @@ def test_vmap_shared_lattice() -> None:
     shifts = build_periodic_shifts(lattice, periodic, cutoff.disp2)
 
     def energy(structure: Structure) -> Tensor:
-        return dftd3(structure, param, shifts=shifts, cutoff=cutoff)
+        return dftd3(structure, param, pairs=dense_from(shifts), cutoff=cutoff)
 
     with pytest.raises(IndexError):
         torch.func.vmap(energy)(batch)
@@ -86,7 +87,7 @@ def test_shifts_too_short() -> None:
     shifts = build_periodic_shifts(lattice, periodic, cutoff.cn)
 
     with pytest.raises(ValueError, match="cutoff"):
-        dftd3(cell, param, shifts=shifts, cutoff=cutoff)
+        dftd3(cell, param, pairs=dense_from(shifts), cutoff=cutoff)
 
 
 def test_shifts_for_a_larger_cell() -> None:
@@ -95,7 +96,7 @@ def test_shifts_for_a_larger_cell() -> None:
     same = Cutoff(cn=cutoff.disp2, disp2=cutoff.disp2)
 
     with pytest.raises(ValueError, match="image rings"):
-        dftd3(cell, param, shifts=shifts, cutoff=same)
+        dftd3(cell, param, pairs=dense_from(shifts), cutoff=same)
 
 
 def test_shifts_missing_an_axis() -> None:
@@ -103,7 +104,7 @@ def test_shifts_missing_an_axis() -> None:
     shifts = build_periodic_shifts(lattice, slab, cutoff.disp2)
 
     with pytest.raises(ValueError, match="periodic axis"):
-        dftd3(cell, param, shifts=shifts, cutoff=cutoff)
+        dftd3(cell, param, pairs=dense_from(shifts), cutoff=cutoff)
 
 
 @pytest.mark.parametrize("s9", [1.0, torch.tensor(1.0, dtype=torch.double)])
@@ -116,13 +117,14 @@ def test_three_body_is_evaluated(s9: float | Tensor) -> None:
     off = dftd3(cell, {**param, "s9": 0.0}, cutoff=cut)
     assert not torch.allclose(energy, off, atol=1e-10, rtol=0)
 
-    c6 = disp.D3Model(cutoff=cut).c6(cell)
-    e3 = disp.dispersion3(cell, par, c6, cutoff=cut)
+    c6 = c6_of(cell, cut).dense()
+    shifts = shifts_of(cell, cut.disp3)
+    e3 = disp.dispersion3(cell, par, c6, pairs=shifts, cutoff=cut)
     assert pytest.approx(e3.cpu(), abs=1e-12) == (energy - off).cpu()
     assert (
         pytest.approx(e3.cpu(), abs=1e-12)
-        == damping.dispersion_atm_periodic(
-            cell, c6, damping.DampingParam(s9=s9), cutoff=cut.disp3
+        == threebody.dispersion_atm_periodic(
+            cell, c6, damping.DampingParam(s9=s9), shifts, cutoff=cut.disp3
         ).cpu()
     )
     assert (
@@ -144,4 +146,5 @@ def test_three_body_zero_tensor_with_grad() -> None:
 
     off = dftd3(cell, {**param, "s9": 0.0}, cutoff=cut)
     full = dftd3(cell, {**param, "s9": 1.0}, cutoff=cut)
+    assert pytest.approx(off.cpu(), abs=1e-12) == energy.detach().cpu()
     assert pytest.approx(grad.item(), abs=1e-12) == (full - off).sum().item()

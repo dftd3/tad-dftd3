@@ -22,7 +22,7 @@ from tad_mctc import Structure
 from tad_mctc.batch import pack
 from tad_mctc.data import radii
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.typing import DD, Tensor
+from tad_mctc.typing import DD, TableFunction, Tensor
 
 from tad_dftd3 import Cutoff, damping, data, dftd3, model, reference
 from tad_dftd3.data.table import TABLES, element_table
@@ -227,10 +227,13 @@ def test_table_shapes() -> None:
 def test_given_table_skips_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """A table that is passed is checked without building the default."""
 
-    def default(**_: object) -> Tensor:
+    def default(
+        *, device: torch.device | None = None, dtype: torch.dtype
+    ) -> Tensor:
         raise AssertionError("default table built")
 
-    monkeypatch.setitem(TABLES, "r4r2_table", (default, (119,)))
+    entry: tuple[TableFunction, tuple[int, ...]] = (default, (119,))
+    monkeypatch.setitem(TABLES, "r4r2_table", entry)
 
     table = data.R4R2(dtype=torch.double)
     like = torch.zeros(1, dtype=torch.double)

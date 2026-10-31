@@ -26,6 +26,7 @@ from tad_mctc.typing import DD as DDict
 
 from tad_dftd3 import Cutoff, D3Model, DampingParam, dftd3
 from tad_dftd3.data import R4R2
+from tad_dftd3.disp import default_damping
 
 from ..conftest import DEVICE
 
@@ -60,9 +61,33 @@ def test_replace_cutoff() -> None:
     assert not torch.equal(model(structure, param), dftd3(structure, param))
 
 
-def test_c6_shape() -> None:
+def test_steps_shapes() -> None:
+    """Each step of the model, as calling it runs them."""
     structure = _structure()
-    assert D3Model().c6(structure).shape == (3, 3)
+    model = D3Model()
+
+    environment = model.environment(structure)
+    assert environment.cn.shape == (3,)
+    weights = model.weights(structure, environment)
+    assert weights.shape == (3, 7)
+    assert model.coefficients(structure, weights).dense().shape == (3, 3)
+
+
+def test_steps_compose_to_model() -> None:
+    """The steps, called one by one as the command line does, give the
+    energy of the model."""
+    structure, param = _structure(), _param()
+    model = D3Model()
+    damping = default_damping(param)
+    assert damping.three is not None
+
+    environment = model.environment(structure)
+    weights = model.weights(structure, environment)
+    c6 = model.coefficients(structure, weights).dense()
+    energy2 = model.dispersion2(structure, param, c6, None, damping.two)
+    energy3 = model.dispersion3(structure, param, c6, None, damping.three)
+
+    assert torch.equal(energy2 + energy3, model(structure, param))
 
 
 def test_table_gradient_and_to() -> None:

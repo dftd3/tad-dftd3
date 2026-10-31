@@ -33,11 +33,13 @@ from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import DampingParam, dftd3, disp
 from tad_dftd3.cutoff import Cutoff
-from tad_dftd3.damping import dispersion_atm, dispersion_atm_periodic
+from tad_dftd3.pairs import DensePairs
+from tad_dftd3.threebody import dispersion_atm, dispersion_atm_periodic
 
-from ..cells import TRICLINIC, cells, param_on, random_cell
+from ..cells import TRICLINIC, cells, param_atm_on, random_cell
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom, reference_gradient
+from ..utils import c6_of, dense_from, shifts_of
 
 cutoff = Cutoff(cn=15.0, disp2=20.0, disp3=10.0)
 
@@ -49,16 +51,12 @@ ATM = DampingParam(s9=1.0)
 """The three-body term with its default damping parameters."""
 
 
-def _param() -> dict[str, Tensor | float]:
-    return {**param_on(DD64), "s9": torch.tensor(1.0, **DD64)}
-
-
 def _check(structure: Structure, cut: Cutoff = cutoff) -> Tensor:
     """
     The energy of `structure`, after checking it against s-dftd3 at the
     same cutoffs, and that the three-body term is part of it.
     """
-    p = _param()
+    p = param_atm_on(DD64)
     ref = reference_energy_per_atom(structure, p, cutoff=cut)
     energy = dftd3(structure, p, cutoff=cut)
 
@@ -98,7 +96,10 @@ def test_smooth_cutoff(width3: float) -> None:
 
     energy = _check(structure, cut)
     assert not torch.allclose(
-        energy, dftd3(structure, _param(), cutoff=cutoff), atol=1e-9, rtol=0
+        energy,
+        dftd3(structure, param_atm_on(DD64), cutoff=cutoff),
+        atol=1e-9,
+        rtol=0,
     )
 
 
@@ -115,7 +116,7 @@ def test_unwrapped_positions(name: str) -> None:
     unwrapped = structure.positions + offsets.to(**DD64) @ structure.lattice
 
     energy = _check(structure.replace(positions=unwrapped))
-    wrapped = dftd3(structure, _param(), cutoff=cutoff)
+    wrapped = dftd3(structure, param_atm_on(DD64), cutoff=cutoff)
     assert pytest.approx(wrapped.cpu(), abs=tol, rel=0) == energy.cpu()
 
 
@@ -160,12 +161,14 @@ def test_batch() -> None:
     ]
     batch = pack_structures(systems)
 
-    energy = dftd3(batch, _param(), cutoff=cutoff)
+    energy = dftd3(batch, param_atm_on(DD64), cutoff=cutoff)
 
     assert energy.shape == batch.numbers.shape
     for i, system in enumerate(systems):
         nat = system.numbers.shape[-1]
-        ref = reference_energy_per_atom(system, _param(), cutoff=cutoff)
+        ref = reference_energy_per_atom(
+            system, param_atm_on(DD64), cutoff=cutoff
+        )
         assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy[i, :nat].cpu()
         assert (energy[i, nat:] == 0).all()
 
@@ -181,9 +184,11 @@ def test_batch_shared_lattice() -> None:
         lattice=first.lattice,
     )
 
-    energy = dftd3(batch, _param(), cutoff=cutoff)
+    energy = dftd3(batch, param_atm_on(DD64), cutoff=cutoff)
     for i, system in enumerate([first, second]):
-        ref = reference_energy_per_atom(system, _param(), cutoff=cutoff)
+        ref = reference_energy_per_atom(
+            system, param_atm_on(DD64), cutoff=cutoff
+        )
         assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy[i].cpu()
 
 
@@ -192,13 +197,17 @@ def test_batch_shared_lattice() -> None:
 def test_chunks(max_triples: int, checkpoint: bool) -> None:
     """The size of a block of triples and checkpointing change nothing."""
     structure = cells["periodic_triclinic"].to(DEVICE)
-    c6 = disp.D3Model(cutoff=cutoff).c6(structure)
+    c6 = c6_of(structure, cutoff).dense()
+    shifts = shifts_of(structure, cutoff.disp3)
 
-    ref = dispersion_atm_periodic(structure, c6, ATM, cutoff=cutoff.disp3)
+    ref = dispersion_atm_periodic(
+        structure, c6, ATM, shifts, cutoff=cutoff.disp3
+    )
     energy = dispersion_atm_periodic(
         structure,
         c6,
         ATM,
+        shifts,
         cutoff=cutoff.disp3,
         max_triples=max_triples,
         checkpoint=checkpoint,
@@ -212,8 +221,11 @@ def test_shifts_given() -> None:
     assert structure.lattice is not None and structure.periodic is not None
     shifts = build_periodic_shifts(structure.lattice, structure.periodic, 20.0)
 
-    ref = dftd3(structure, _param(), cutoff=cutoff)
-    energy = dftd3(structure, _param(), cutoff=cutoff, shifts=shifts)
+    ref = dftd3(
+        structure, param_atm_on(DD64), cutoff=cutoff, pairs=DensePairs()
+    )
+    pairs = dense_from(shifts)
+    energy = dftd3(structure, param_atm_on(DD64), cutoff=cutoff, pairs=pairs)
     assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
 
 
@@ -221,7 +233,7 @@ def test_shifts_too_short() -> None:
     structure = cells["periodic_triclinic"].to(DEVICE)
     assert structure.lattice is not None and structure.periodic is not None
     shifts = build_periodic_shifts(structure.lattice, structure.periodic, 5.0)
-    c6 = disp.D3Model(cutoff=cutoff).c6(structure)
+    c6 = c6_of(structure, cutoff).dense()
 
     with pytest.raises(ValueError):
         dispersion_atm_periodic(structure, c6, ATM, shifts, cutoff=cutoff.disp3)
@@ -239,7 +251,7 @@ def test_shifts_without_lattice() -> None:
 
     # also through the dispatch, where shifts select the periodic path
     with pytest.raises(ValueError, match="lattice"):
-        disp.dispersion3(molecule, _param(), c6, pairs=shifts)
+        disp.dispersion3(molecule, param_atm_on(DD64), c6, pairs=shifts)
 
 
 def test_wrong_function_for_the_system() -> None:
@@ -251,12 +263,24 @@ def test_wrong_function_for_the_system() -> None:
     with pytest.raises(ValueError, match="dispersion_atm_periodic"):
         dispersion_atm(cell, c6, ATM)
     with pytest.raises(ValueError, match="lattice"):
-        dispersion_atm_periodic(molecule, c6, ATM)
+        dispersion_atm_periodic(molecule, c6, ATM, shifts_of(cell, 10.0))
+
+
+def test_cell_without_shifts() -> None:
+    """A term never builds the shifts of a cell: without them, the dense
+    terms raise rather than treat the cell as a molecule."""
+    cell = cells["periodic_triclinic"].to(DEVICE)
+    c6 = torch.ones(*cell.numbers.shape, cell.numbers.shape[-1], **DD64)
+
+    with pytest.raises(ValueError, match="shifts"):
+        disp.dispersion3(cell, param_atm_on(DD64), c6, cutoff=cutoff)
+    with pytest.raises(ValueError, match="shifts"):
+        disp.dispersion2(cell, param_atm_on(DD64), c6, cutoff=cutoff)
 
 
 def test_s9_zero_skips_three_body() -> None:
     structure = cells["urea"].to(DEVICE)
-    p = _param()
+    p = param_atm_on(DD64)
 
     off = dftd3(structure, {**p, "s9": 0.0}, cutoff=cutoff)
     ref = reference_energy_per_atom(structure, {**p, "s9": 0.0}, cutoff=cutoff)
@@ -268,7 +292,7 @@ def test_gradient_and_virial(name: str) -> None:
     """Position gradient and virial (strain derivative) against s-dftd3."""
     structure = cells[name].to(DEVICE)
     assert structure.lattice is not None
-    p = _param()
+    p = param_atm_on(DD64)
 
     strain = torch.zeros(3, 3, requires_grad=True, **DD64)
     positions = structure.positions.clone().requires_grad_(True)
@@ -298,6 +322,7 @@ def test_no_triples_keeps_graph() -> None:
     c6 = torch.ones(2, 2, **DD64)
 
     # shorter than every distance
-    energy = dispersion_atm_periodic(structure, c6, ATM, cutoff=1.0)
+    shifts = shifts_of(structure, 1.0)
+    energy = dispersion_atm_periodic(structure, c6, ATM, shifts, cutoff=1.0)
     (grad,) = torch.autograd.grad(energy.sum(), pos)
     assert (energy == 0).all() and (grad == 0).all()

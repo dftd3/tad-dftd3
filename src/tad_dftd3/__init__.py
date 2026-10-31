@@ -84,9 +84,12 @@ from . import (
     disp,
     model,
     ncoord,
+    pairs,
+    pairvalues,
     param,
     reference,
-    sparse,
+    threebody,
+    twobody,
 )
 from .__version__ import __version__
 from .cutoff import Cutoff
@@ -139,8 +142,11 @@ __all__ = [
     "disp",
     "model",
     "ncoord",
+    "pairs",
+    "pairvalues",
     "param",
     "reference",
-    "sparse",
+    "threebody",
+    "twobody",
     "__version__",
 ]

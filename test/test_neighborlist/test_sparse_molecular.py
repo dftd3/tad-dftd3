@@ -29,10 +29,11 @@ from tad_mctc.typing import DD
 from tad_dftd3 import dftd3, disp
 from tad_dftd3.cutoff import Cutoff
 from tad_dftd3.model import AtomicC6
+from tad_dftd3.pairs import SparsePairs
 
 from ..cells import param_on
 from ..conftest import DEVICE, compile_test
-from ..utils import load_structure
+from ..utils import c6_of, load_structure, pairs_for
 
 cutoff = Cutoff(cn=15.0, disp2=20.0)
 
@@ -54,7 +55,8 @@ def test_matches_dense(source: tuple[str, str]) -> None:
     p = param_on(DD64)
 
     dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -68,7 +70,8 @@ def test_batch_matches_dense() -> None:
     p = param_on(DD64)
 
     dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -83,9 +86,8 @@ def test_wide_list_matches_dense(skin: float) -> None:
     )
 
     dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(
-        structure, p, cutoff=cutoff, nbl_cn=nbl_cn, nbl_disp2=nbl_disp2
-    )
+    pairs = SparsePairs(cn=nbl_cn, disp2=nbl_disp2)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -96,37 +98,24 @@ def test_gradient_matches_dense() -> None:
     def grad(sparse: bool) -> torch.Tensor:
         pos = structure.positions.clone().requires_grad_(True)
         s = structure.replace(positions=pos)
-        energy = dftd3(s, p, cutoff=cutoff, sparse=sparse).sum()
+        pairs = pairs_for(s, cutoff, sparse)
+        energy = dftd3(s, p, cutoff=cutoff, pairs=pairs).sum()
         return torch.autograd.grad(energy, pos)[0]
 
     assert pytest.approx(grad(False).cpu(), abs=1e-12) == grad(True).cpu()
-
-
-def test_mixed_dense_and_sparse() -> None:
-    structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = param_on(DD64)
-    (nbl_cn,) = build_neighborlists(structure, (cutoff.cn,))
-
-    dense = dftd3(structure, p, cutoff=cutoff)
-    mixed = dftd3(structure, p, cutoff=cutoff, nbl_cn=nbl_cn)
-    assert pytest.approx(dense.cpu(), abs=tol) == mixed.cpu()
 
 
 def test_jacrev_matches_dense() -> None:
     """Over the lists, C6 is factored per atom (see `AtomicC6`)."""
     structure = _molecule(("other", "C6H5I-CH3SH"))
     p = param_on(DD64)
-    nbl_cn, nbl_disp2 = build_neighborlists(
-        structure, (cutoff.cn, cutoff.disp2)
-    )
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
 
     def energy(pos: torch.Tensor, sparse: bool) -> torch.Tensor:
         moved = structure.replace(positions=pos)
         if not sparse:
             return dftd3(moved, p, cutoff=cutoff).sum()
-        return dftd3(
-            moved, p, cutoff=cutoff, nbl_cn=nbl_cn, nbl_disp2=nbl_disp2
-        ).sum()
+        return dftd3(moved, p, cutoff=cutoff, pairs=pairs).sum()
 
     pos = structure.positions
     dense = torch.func.jacrev(energy)(pos, False)
@@ -142,8 +131,7 @@ def test_compile_factored_c6() -> None:
     nbl_cn, nbl_disp2 = build_neighborlists(
         structure, (cutoff.cn, cutoff.disp2)
     )
-    model = disp.D3Model(cutoff=cutoff)
-    c6 = model.factored_c6(structure, nbl_cn)
+    c6 = c6_of(structure, cutoff, nbl_cn)
 
     def energy(c6: AtomicC6) -> torch.Tensor:
         return disp.dispersion2(

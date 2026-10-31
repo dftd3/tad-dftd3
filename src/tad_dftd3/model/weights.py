@@ -60,7 +60,9 @@ WeightingFunction = Callable[[Tensor], Tensor]
 Function that weights the reference systems by the difference of their
 coordination number to the one of the atom, as the logarithm of the
 (unnormalized) weight, so that :func:`weight_references` can normalize the
-weights without them underflowing.
+weights without them underflowing. A function returning the plain weight
+(``exp(-4*dcn**2)``) is not detected and gives nearly uniform weights: it
+must return the logarithm (``-4*dcn**2``).
 """
 
 

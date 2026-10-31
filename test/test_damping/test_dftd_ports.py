@@ -30,12 +30,12 @@ import pytest
 import torch
 from tad_mctc import Structure
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import Cutoff, Damping, DampingParam, dftd3
 from tad_dftd3.damping import damping_from_name
+from tad_dftd3.pairs import DensePairs, SparsePairs
 
 from ..cells import cells
 from ..conftest import DEVICE, compile_test
@@ -124,16 +124,15 @@ def test_sparse_matches_dense(name: str, kind: str) -> None:
     """The neighbour-list evaluation of every term agrees with the dense."""
     damping, param = _case(name)
     structure = {"molecule": molecule, "batch": batch, "cell": cell}[kind]()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    pairs = SparsePairs.build(
+        structure, cutoff, three_body=damping.three is not None
+    )
 
-    dense = dftd3(structure, param, cutoff=cutoff, damping=damping)
+    dense = dftd3(
+        structure, param, cutoff=cutoff, damping=damping, pairs=DensePairs()
+    )
     sparse = dftd3(
-        structure,
-        param,
-        cutoff=cutoff,
-        damping=damping,
-        sparse=True,
-        nbl_disp3=nbl,
+        structure, param, cutoff=cutoff, damping=damping, pairs=pairs
     )
     assert pytest.approx(dense.cpu(), abs=1e-12, rel=0) == sparse.cpu()
 

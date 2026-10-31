@@ -18,20 +18,27 @@ Dispersion energy
 
 This module provides the dispersion energy evaluation for the pairwise interactions.
 
-How the pairs (and triples) of a term are enumerated is chosen by what is
-passed as its `pairs`:
+How the pairs of the terms are enumerated is a :data:`~tad_dftd3.pairs.Pairs`,
+dense or sparse for all terms (see :mod:`tad_dftd3.pairs`). Each term reads
+its own entry (:data:`~tad_dftd3.pairs.TermPairs`), and chooses its
+evaluation by the entry's type:
 
-- ``None``: all pairs of a molecule, or of a cell with every periodic image
-  within the cutoff (the image shifts are built here, eagerly);
-- a :class:`~tad_mctc.neighbor.images.PeriodicShifts`: the same for a cell,
-  with pre-built shifts, as needed under ``torch.func`` and
-  ``torch.compile``;
-- a :class:`~tad_mctc.neighbor.list.NeighborList`: the sparse evaluation of
-  :mod:`tad_dftd3.sparse`;
-- for the three-body term also a :class:`~tad_dftd3.sparse.TripleList`,
-  the triangles of a list built beforehand, to reuse over many calls (e.g.
-  the steps of a molecular dynamics) and as needed under
-  ``torch.compile(fullgraph=True)`` and ``vmap``.
+- ``None``: all pairs of a molecule;
+- a :class:`~tad_mctc.neighbor.images.PeriodicShifts`: all pairs of a cell,
+  with every periodic image within the cutoff;
+- a :class:`~tad_mctc.neighbor.list.NeighborList`: the sum over the list;
+- for the three-body term also a :class:`~tad_mctc.neighbor.triples.TripleList`,
+  the triangles of a list, as :class:`~tad_dftd3.pairs.SparsePairs` holds
+  them.
+
+The pairs are built before the terms, eagerly, as s-dftd3 builds its lattice
+points: by :class:`D3Model` if not given, or beforehand (see
+:mod:`tad_dftd3.pairs`), as needed under ``torch.func`` and
+``torch.compile``. The two- and three-body terms never build them, so for
+them a cell needs its shifts.
+
+The evaluations themselves live with their term, in :mod:`tad_dftd3.twobody`
+and :mod:`tad_dftd3.threebody`; this module is the flow of the model.
 
 Example
 -------
@@ -73,40 +80,41 @@ Example
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypeAlias
+from typing import Any, NamedTuple, TypeAlias
 
-import torch
-from tad_mctc import Structure, storch
-from tad_mctc.batch import real_pairs
-from tad_mctc.ncoord.common import _periodic_images
-from tad_mctc.neighbor.images import PeriodicShifts, build_periodic_shifts
-from tad_mctc.neighbor.list import NeighborList, build_neighborlists
+from tad_mctc import Structure
+from tad_mctc.neighbor.images import PeriodicShifts
+from tad_mctc.neighbor.list import NeighborList
+from tad_mctc.neighbor.triples import TripleList
 from tad_mctc.tree import Node, child, context
-from tad_mctc.typing import DD, CountingFunction, TableFunction, Tensor
+from tad_mctc.typing import CountingFunction, TableFunction, Tensor
 
 from . import model, ncoord
-from .cutoff import Cutoff, smooth_cutoff
+from .cutoff import Cutoff
 from .damping import (
     Damping,
     DampingParam,
-    PairData,
     ThreeBodyDamping,
     TwoBodyDamping,
     ZeroThreeBodyD3,
     as_damping_param,
     damping_from_name,
-    dispersion_atm,
-    dispersion_atm_periodic,
 )
 from .data.table import element_table
 from .model.c6 import AtomicC6
 from .model.weights import WeightingFunction
+from .pairs import DensePairs, Pairs, SparsePairs, TermPairs
 from .reference import Reference, _default_reference
-from .sparse import TripleList, dispersion2_sparse, dispersion_atm_sparse
+from .threebody import (
+    dispersion_atm,
+    dispersion_atm_periodic,
+    dispersion_atm_sparse,
+)
+from .twobody import _dispersion2_dense, dispersion2_sparse
 
 __all__ = [
     "D3Model",
-    "Pairs",
+    "Environment",
     "default_damping",
     "dftd3",
     "dispersion",
@@ -115,11 +123,18 @@ __all__ = [
 ]
 
 
-Pairs: TypeAlias = PeriodicShifts | NeighborList | None
-"""How the pairs of a term are enumerated, see the module docstring."""
-
 Param: TypeAlias = DampingParam | Mapping[str, Any]
 """Damping parameters, or a dictionary of them, see :func:`dftd3`."""
+
+
+class Environment(NamedTuple):
+    """
+    The per-atom descriptors the coefficients of a dispersion model depend
+    on: for D3, the coordination number (D4 adds the partial charges).
+    """
+
+    cn: Tensor
+    """Coordination number of each atom, of the shape of the numbers."""
 
 
 class D3Model(Node):
@@ -132,6 +147,12 @@ class D3Model(Node):
     ``D3Model()(structure, param)`` is :func:`dftd3`, which builds a model
     from its keyword arguments. Another variant is obtained with
     :meth:`replace`, e.g. ``model.replace(cutoff=Cutoff(disp2=50.0))``.
+
+    Calling the model runs its steps in the order of s-dftd3's
+    ``get_dispersion``: :meth:`environment`, :meth:`weights`,
+    :meth:`coefficients`, :meth:`dispersion2` and :meth:`dispersion3`. Each
+    is a public method, which can also be called on its own, e.g. to inspect
+    or time a step.
 
     A frozen :class:`~tad_mctc.tree.Node`, compared and hashed by identity. A
     tensor in one of the tables is a pytree leaf, so it can be differentiated
@@ -159,6 +180,12 @@ class D3Model(Node):
     weighting_function : WeightingFunction, optional
         Logarithm of the weight of a reference system, see
         :data:`tad_dftd3.model.WeightingFunction`.
+    max_triples : int, optional
+        For the three-body term of a cell or over a neighbour list, the
+        upper bound on the triples evaluated at once, see :func:`dftd3`.
+    checkpoint : bool, optional
+        Recompute each chunk of pairs and triples in the backward pass, see
+        :func:`dftd3`.
     """
 
     rcov_table: Tensor | TableFunction | None = child(default=None)
@@ -170,95 +197,8 @@ class D3Model(Node):
     weighting_function: WeightingFunction = context(
         default=model.gaussian_log_weight
     )
-
-    def c6(
-        self,
-        structure: Structure,
-        pairs: Pairs = None,
-        *,
-        checkpoint: bool = False,
-    ) -> Tensor:
-        """
-        Atomic C6 dispersion coefficients of `structure`, of shape
-        ``(..., nat, nat)``: the dense form of :meth:`factored_c6`, whose
-        arguments these are.
-
-        Returns
-        -------
-        Tensor
-            C6 coefficients for all pairs of atoms.
-        """
-        return self.factored_c6(structure, pairs, checkpoint=checkpoint).dense()
-
-    def factored_c6(
-        self,
-        structure: Structure,
-        pairs: Pairs = None,
-        *,
-        checkpoint: bool = False,
-    ) -> AtomicC6:
-        """
-        Atomic C6 dispersion coefficients of `structure`, factored per atom
-        (see :class:`~tad_dftd3.model.AtomicC6`), as :meth:`__call__` passes
-        them to the dispersion terms.
-
-        Parameters
-        ----------
-        structure : Structure
-            The system, a molecule or a periodic cell, see :func:`dftd3`.
-        pairs : PeriodicShifts | NeighborList | None, optional
-            How the pairs of the coordination number are enumerated, see
-            :class:`tad_mctc.ncoord.common.CNModel`.
-        checkpoint : bool, optional
-            For a neighbour list, recompute each chunk of pairs of the
-            coordination number in the backward pass (mode ``"recompute"``
-            of :class:`~tad_mctc.ncoord.common.CNModel`). Defaults to
-            ``False``.
-
-        Returns
-        -------
-        AtomicC6
-            C6 coefficients for all pairs of atoms.
-        """
-        ref = self.ref
-        if ref is None:
-            ref = _default_reference(structure.positions)
-
-        cn = self.coordination_number(structure, pairs, checkpoint=checkpoint)
-        weights = model.weight_references(
-            structure.numbers, cn, ref, self.weighting_function
-        )
-        return model.factored_c6(structure.numbers, weights, ref)
-
-    def coordination_number(
-        self,
-        structure: Structure,
-        pairs: Pairs = None,
-        *,
-        checkpoint: bool = False,
-    ) -> Tensor:
-        """
-        D3 coordination number of `structure`, as :meth:`factored_c6` uses
-        it, whose arguments these are.
-
-        Returns
-        -------
-        Tensor
-            Coordination number of each atom, of the shape of
-            ``structure.numbers``.
-        """
-        cn_model = ncoord.cn_d3.replace(
-            count=self.counting_function,
-            cutoff=self.cutoff.cn,
-            rcov=element_table(
-                self.rcov_table, "rcov_table", structure.positions
-            ),
-        )
-        # `CNModel` takes the mode for a neighbour list only.
-        recompute = checkpoint and isinstance(pairs, NeighborList)
-        return cn_model(
-            structure, pairs, mode="recompute" if recompute else "graph"
-        )
+    max_triples: int = context(default=2_000_000)
+    checkpoint: bool = context(default=False)
 
     def __call__(
         self,
@@ -266,13 +206,7 @@ class D3Model(Node):
         param: Param,
         *,
         damping: Damping | None = None,
-        shifts: PeriodicShifts | None = None,
-        nbl_cn: NeighborList | None = None,
-        nbl_disp2: NeighborList | None = None,
-        nbl_disp3: NeighborList | TripleList | None = None,
-        sparse: bool = False,
-        max_triples: int = 2_000_000,
-        checkpoint: bool = False,
+        pairs: Pairs | None = None,
     ) -> Tensor:
         """
         Atom-resolved DFT-D3 dispersion energy, see :func:`dftd3`, whose
@@ -283,64 +217,207 @@ class D3Model(Node):
         Tensor
             Energy of each atom, of the shape of ``structure.numbers``.
         """
-        param = as_damping_param(param)
-        if damping is None:
-            damping = default_damping(param)
+        param, damping, pairs = self._prepare(structure, param, damping, pairs)
 
-        if sparse:
-            nbl_cn, nbl_disp2, nbl_disp3 = self._missing_lists(
-                structure,
-                nbl_cn,
-                nbl_disp2,
-                nbl_disp3,
-                three_body=damping.three is not None,
-            )
+        env = self.environment(structure, pairs.cn)
+        weights = self.weights(structure, env)
+        c6: Tensor | AtomicC6 = self.coefficients(structure, weights)
+        if isinstance(pairs, DensePairs):
+            # The dense terms read the matrix: built once for both.
+            c6 = _matrix(c6)
 
-        c6 = self.factored_c6(
-            structure,
-            shifts if nbl_cn is None else nbl_cn,
-            checkpoint=checkpoint,
+        energy = self.dispersion2(
+            structure, param, c6, pairs.disp2, damping.two
         )
-        return dispersion(
+        if damping.three is not None:
+            # Not added in place: under `vmap` over `s9`, only the
+            # three-body term is batched, and the two-body energy cannot
+            # take its batch dimension.
+            energy = energy + self.dispersion3(
+                structure, param, c6, pairs.disp3, damping.three
+            )
+        return energy
+
+    def environment(
+        self,
+        structure: Structure,
+        pairs: PeriodicShifts | NeighborList | None = None,
+    ) -> Environment:
+        """
+        The atomic environment of `structure`: its D3 coordination number.
+
+        Parameters
+        ----------
+        structure : Structure
+            The system, a molecule or a periodic cell, see :func:`dftd3`.
+        pairs : PeriodicShifts | NeighborList | None, optional
+            How the pairs of the coordination number are enumerated: the
+            ``cn`` entry of a :data:`~tad_dftd3.pairs.Pairs`, see
+            :class:`tad_mctc.ncoord.common.CNModel`. With :attr:`checkpoint`,
+            each chunk of a neighbour list is recomputed in the backward
+            pass (mode ``"recompute"`` of
+            :class:`~tad_mctc.ncoord.common.CNModel`).
+
+        Returns
+        -------
+        Environment
+            The coordination number of each atom.
+        """
+        cn_model = ncoord.cn_d3.replace(
+            count=self.counting_function,
+            cutoff=self.cutoff.cn,
+            rcov=element_table(
+                self.rcov_table, "rcov_table", structure.positions
+            ),
+        )
+        # `CNModel` takes the mode for a neighbour list only.
+        recompute = self.checkpoint and isinstance(pairs, NeighborList)
+        cn = cn_model(
+            structure, pairs, mode="recompute" if recompute else "graph"
+        )
+        return Environment(cn=cn)
+
+    def weights(self, structure: Structure, environment: Environment) -> Tensor:
+        """
+        Weights of the reference systems of every atom in its `environment`,
+        see :func:`tad_dftd3.model.weight_references`.
+
+        Returns
+        -------
+        Tensor
+            Weights, of shape ``(..., nat, 7)``.
+        """
+        return model.weight_references(
+            structure.numbers,
+            environment.cn,
+            self._reference(structure),
+            self.weighting_function,
+        )
+
+    def coefficients(self, structure: Structure, weights: Tensor) -> AtomicC6:
+        """
+        Atomic C6 coefficients from the reference `weights`, factored per
+        atom (see :class:`~tad_dftd3.model.AtomicC6`); ``.dense()`` is the
+        ``(..., nat, nat)`` matrix.
+
+        Returns
+        -------
+        AtomicC6
+            C6 coefficients for all pairs of atoms.
+        """
+        return model.factored_c6(
+            structure.numbers, weights, self._reference(structure)
+        )
+
+    def dispersion2(
+        self,
+        structure: Structure,
+        param: DampingParam,
+        c6: Tensor | AtomicC6,
+        pairs: PeriodicShifts | NeighborList | None,
+        damping: TwoBodyDamping,
+    ) -> Tensor:
+        """
+        The two-body term with the tables and settings of this model, see
+        :func:`tad_dftd3.disp.dispersion2`.
+        """
+        return dispersion2(
             structure,
             param,
             c6,
+            pairs=pairs,
             damping=damping,
-            shifts=shifts,
-            nbl_disp2=nbl_disp2,
-            nbl_disp3=nbl_disp3,
             rvdw_table=self.rvdw_table,
             r4r2_table=self.r4r2_table,
             cutoff=self.cutoff,
-            max_triples=max_triples,
-            checkpoint=checkpoint,
+            checkpoint=self.checkpoint,
         )
 
-    def _missing_lists(
+    def dispersion3(
         self,
         structure: Structure,
-        nbl_cn: NeighborList | None,
-        nbl_disp2: NeighborList | None,
-        nbl_disp3: NeighborList | TripleList | None,
-        *,
-        three_body: bool,
-    ) -> tuple[NeighborList, NeighborList, NeighborList | TripleList | None]:
+        param: DampingParam,
+        c6: Tensor | AtomicC6,
+        pairs: TermPairs,
+        damping: ThreeBodyDamping,
+    ) -> Tensor:
         """
-        The lists of the coordination number, the two-body term and, with
-        `three_body`, the three-body term, with the missing ones built in one
-        shared search (at the largest of their cutoffs), eagerly: it is data
-        dependent.
+        The three-body term with the tables and settings of this model, see
+        :func:`tad_dftd3.disp.dispersion3`.
         """
-        terms = [(nbl_cn, self.cutoff.cn), (nbl_disp2, self.cutoff.disp2)]
-        build3 = three_body and nbl_disp3 is None
+        return dispersion3(
+            structure,
+            param,
+            c6,
+            pairs=pairs,
+            damping=damping,
+            rvdw_table=self.rvdw_table,
+            r4r2_table=self.r4r2_table,
+            cutoff=self.cutoff,
+            max_triples=self.max_triples,
+            checkpoint=self.checkpoint,
+        )
 
-        missing = tuple(cutoff for nbl, cutoff in terms if nbl is None)
-        if build3:
-            missing += (self.cutoff.disp3,)
-        built = iter(build_neighborlists(structure, missing) if missing else ())
-        lists = [next(built) if nbl is None else nbl for nbl, _ in terms]
+    def _reference(self, structure: Structure) -> Reference:
+        """The reference systems, by default on the device and dtype of
+        `structure` (cached, see :func:`~tad_dftd3.reference._default_reference`).
+        """
+        if self.ref is not None:
+            return self.ref
+        return _default_reference(structure.positions)
 
-        return lists[0], lists[1], next(built) if build3 else nbl_disp3
+    def _prepare(
+        self,
+        structure: Structure,
+        param: Param,
+        damping: Damping | None,
+        pairs: Pairs | None,
+    ) -> tuple[DampingParam, Damping, Pairs]:
+        """
+        The damping parameters, the damping (by default that of the
+        parameters) and the pairs of an evaluation, like s-dftd3's
+        ``get_lattice_points`` before each term. Which pairs lie within a
+        cutoff is data dependent, so they are built here, eagerly, and never
+        by a term: without `pairs`, sparse ones for a cell, whose dense
+        three-body term loops over its atoms in Python, and dense ones for a
+        molecule; dense pairs of a cell get the shift tables they lack (see
+        :meth:`~tad_dftd3.pairs.DensePairs.fill`).
+
+        Raises
+        ------
+        ValueError
+            If the damping has a three-body part and sparse `pairs` have no
+            triples for it: their ``disp3`` of ``None`` would be read as all
+            triples of a molecule.
+        """
+        param = as_damping_param(param)
+        if damping is None:
+            damping = default_damping(param)
+        three_body = damping.three is not None
+
+        if pairs is None:
+            if structure.lattice is None:
+                pairs = DensePairs()
+            else:
+                pairs = SparsePairs.build(
+                    structure,
+                    self.cutoff,
+                    three_body=three_body,
+                    chunk_size=self.max_triples,
+                )
+        if isinstance(pairs, DensePairs):
+            pairs = pairs.fill(structure, self.cutoff, three_body=three_body)
+
+        if (
+            isinstance(pairs, SparsePairs)
+            and three_body
+            and pairs.disp3 is None
+        ):
+            raise ValueError(
+                "The damping has a three-body term, but 'pairs' were "
+                "built without it ('three_body=False')."
+            )
+        return param, damping, pairs
 
 
 def dftd3(
@@ -348,11 +425,7 @@ def dftd3(
     param: Param,
     *,
     damping: Damping | None = None,
-    shifts: PeriodicShifts | None = None,
-    nbl_cn: NeighborList | None = None,
-    nbl_disp2: NeighborList | None = None,
-    nbl_disp3: NeighborList | TripleList | None = None,
-    sparse: bool = False,
+    pairs: Pairs | None = None,
     max_triples: int = 2_000_000,
     checkpoint: bool = False,
     ref: Reference | None = None,
@@ -372,61 +445,33 @@ def dftd3(
     cutoff, and the three-body term over the triples of an atom of the cell
     with two images, as in s-dftd3. Atoms need not lie inside the cell.
 
-    Which images lie within a cutoff depends on the values of the lattice,
-    so by default the image shifts are built eagerly on each call. Under
-    ``torch.compile(fullgraph=True)``, ``vmap`` over cells, or
-    ``jacrev``/``jacfwd`` with respect to the lattice, build them once
-    beforehand, at the largest cutoff of the terms evaluated, and pass them
-    as `shifts`::
+    **Pairs.** How the pairs of each term are enumerated within its cutoff
+    is a :data:`~tad_dftd3.pairs.Pairs`, dense or sparse for all terms (see
+    :mod:`tad_dftd3.pairs`). Which pairs lie within a cutoff depends on the
+    values of the positions and the lattice, so the pairs are built
+    eagerly; by default on each call, sparse for a cell and dense for a
+    molecule. The sparse pairs (:class:`~tad_dftd3.pairs.SparsePairs`), a
+    neighbour list per term, scale linearly with the number of atoms; the
+    triples of the three-body term grow as ``cutoff**6`` per atom, so for a
+    large system a ``cutoff.disp3`` below the default may be needed. The
+    dense three-body term of a molecule needs memory cubic in the number of
+    atoms, whatever the cutoff, and that of a cell loops over its atoms.
 
-        from tad_mctc.neighbor.images import build_periodic_shifts
+    Under ``torch.compile(fullgraph=True)``, ``vmap`` over cells, or
+    ``jacrev``/``jacfwd`` with respect to the lattice, build the pairs
+    beforehand and pass them as `pairs`. To reuse sparse pairs, e.g. over
+    the steps of a molecular dynamics, build them with a skin and rebuild
+    them when they are stale: nothing else checks that the atoms have not
+    moved too far for the skin::
 
-        cutoff = Cutoff()
-        shifts = build_periodic_shifts(
-            structure.lattice,
-            structure.periodic,
-            max(cutoff.cn, cutoff.disp2, cutoff.disp3),
-        )
-
-    **Neighbour lists.** Instead of the dense, all-pairs sums, each term can
-    run over a pre-built, padded neighbour list
-    (:class:`tad_mctc.neighbor.list.NeighborList`, see
-    :mod:`tad_dftd3.sparse`), which scales linearly with the number of
-    atoms, for molecules, batches and cells alike. A list given for a term
-    takes the place of `shifts` for that term. With ``sparse=True``, the
-    lists that are not given are built eagerly on each call, sharing one
-    search: of the coordination number, the two-body term and, if the
-    damping has one, the three-body term. The triples of the last grow as
-    ``cutoff**6`` per atom (see
-    :func:`tad_dftd3.sparse.dispersion_atm_sparse`), so for a large system a
-    ``cutoff.disp3`` below the default may be needed; the dense three-body
-    term of a molecule needs memory cubic in the number of atoms, whatever
-    the cutoff. To reuse the lists, e.g. over the steps of a molecular
-    dynamics, build them once, each at (at least) its own cutoff, with a
-    skin, and rebuild them when :meth:`~tad_mctc.neighbor.list.NeighborList.stale`
-    says so: nothing checks that the atoms have not moved too far for the
-    skin. The three-body term runs over the triangles of its list; built
-    with the list (:class:`~tad_dftd3.sparse.TripleList`) and passed in its
-    place, they are reused too::
-
-        from tad_mctc.neighbor.list import build_neighborlists
-        from tad_dftd3.sparse import TripleList
+        from tad_dftd3.pairs import SparsePairs
 
         cutoff = Cutoff()
-        cutoffs = (cutoff.cn, cutoff.disp2, cutoff.disp3)
-
-        def build(structure):
-            nbl_cn, nbl_disp2, nbl_disp3 = build_neighborlists(
-                structure, cutoffs, skin=1.0
-            )
-            triples = TripleList.from_neighborlist(nbl_disp3)
-            return dict(nbl_cn=nbl_cn, nbl_disp2=nbl_disp2, nbl_disp3=triples)
-
-        lists = build(structure)
+        pairs = SparsePairs.build(structure, cutoff, skin=1.0)
         for step in trajectory:
-            if lists["nbl_cn"].stale(structure):  # all were built together
-                lists = build(structure)
-            energy = dftd3(structure, param, cutoff=cutoff, **lists)
+            if pairs.stale(structure):
+                pairs = SparsePairs.build(structure, cutoff, skin=1.0)
+            energy = dftd3(structure, param, cutoff=cutoff, pairs=pairs)
             ...
 
     To differentiate with respect to the positions or the lattice with
@@ -452,23 +497,11 @@ def dftd3(
         zero. A tensor `s9` always gets the three-body term, even at zero:
         the choice must be static under ``torch.compile`` and ``vmap``, and
         the derivative with respect to `s9` is the three-body energy.
-    shifts : PeriodicShifts | None, optional
-        Periodic image shifts of a cell, at least at the cutoffs of the
-        terms that do not have a neighbour list. Defaults to building them
-        on each call.
-    nbl_cn, nbl_disp2, nbl_disp3 : NeighborList | None, optional
-        Neighbour lists of the coordination number, the two-body and the
-        three-body term, each built at least at its cutoff. For the
-        three-body term, also the triangles of its list
-        (:meth:`TripleList.from_neighborlist
-        <tad_dftd3.sparse.TripleList.from_neighborlist>`), built once and
-        valid as long as the list: reused over the steps of a molecular
-        dynamics, and needed under ``torch.compile(fullgraph=True)`` or
-        ``vmap``.
-    sparse : bool, optional
-        Build the lists that are not given: of the coordination number, the
-        two-body term and, if the damping has one, the three-body term.
-        Defaults to ``False``.
+    pairs : DensePairs | SparsePairs | None, optional
+        How the pairs of each term are enumerated, built (at least) at the
+        cutoffs of `cutoff`; sparse pairs need the triples of the three-body
+        term if the damping has one. Defaults to building them on each
+        call: sparse for a cell, dense for a molecule.
     max_triples : int, optional
         For the three-body term of a cell or over a neighbour list, the
         upper bound on the triples evaluated at once in the forward pass.
@@ -513,8 +546,8 @@ def dftd3(
     ------
     ValueError
         If an element table does not have the shape of its default, a
-        parameter the damping needs is not set, or `shifts` or a neighbour
-        list does not match the structure or its cutoff.
+        parameter the damping needs is not set, or `pairs` do not match
+        the structure or its cutoffs.
     """
     return D3Model(
         rcov_table=rcov_table,
@@ -524,18 +557,9 @@ def dftd3(
         cutoff=cutoff,
         counting_function=counting_function,
         weighting_function=weighting_function,
-    )(
-        structure,
-        param,
-        damping=damping,
-        shifts=shifts,
-        nbl_cn=nbl_cn,
-        nbl_disp2=nbl_disp2,
-        nbl_disp3=nbl_disp3,
-        sparse=sparse,
         max_triples=max_triples,
         checkpoint=checkpoint,
-    )
+    )(structure, param, damping=damping, pairs=pairs)
 
 
 def default_damping(param: DampingParam) -> Damping:
@@ -558,9 +582,7 @@ def dispersion(
     c6: Tensor | AtomicC6,
     *,
     damping: Damping | None = None,
-    shifts: PeriodicShifts | None = None,
-    nbl_disp2: NeighborList | None = None,
-    nbl_disp3: NeighborList | TripleList | None = None,
+    pairs: Pairs | None = None,
     rvdw_table: Tensor | TableFunction | None = None,
     r4r2_table: Tensor | TableFunction | None = None,
     cutoff: Cutoff = Cutoff(),
@@ -580,12 +602,14 @@ def dispersion(
     c6 : Tensor | AtomicC6
         Atomic C6 dispersion coefficients, as the ``(..., nat, nat)`` matrix
         or factored per atom (:class:`~tad_dftd3.model.AtomicC6`, as from
-        :meth:`D3Model.factored_c6`). Over a neighbour list, the factored
-        form takes no memory quadratic in the number of atoms.
+        :meth:`D3Model.coefficients`). With sparse pairs, the factored form
+        takes no memory quadratic in the number of atoms.
     damping : Damping | None, optional
         The damping. Defaults to :func:`default_damping` of `param`.
-    shifts, nbl_disp2, nbl_disp3
+    pairs : DensePairs | SparsePairs | None, optional
         How the pairs of each term are enumerated, see :func:`dftd3`.
+        Defaults to dense pairs; dense pairs of a cell get the shift tables
+        they lack built on each call.
     rvdw_table, r4r2_table : Tensor | TableFunction | None, optional
         Element tables, see :func:`dftd3`.
     cutoff : Cutoff, optional
@@ -597,48 +621,32 @@ def dispersion(
     -------
     Tensor
         Atom-resolved DFT-D3 dispersion energy for each geometry.
+
+    Raises
+    ------
+    ValueError
+        If `damping` has a three-body part and sparse `pairs` have no
+        triples for it.
     """
-    param = as_damping_param(param)
-    if damping is None:
-        damping = default_damping(param)
-
-    # A term without a neighbour list needs the C6 matrix: built once for
-    # both, and only then.
-    matrix = c6
-    if isinstance(c6, AtomicC6) and (
-        nbl_disp2 is None or (damping.three is not None and nbl_disp3 is None)
-    ):
-        matrix = c6.dense()
-
-    energy = dispersion2(
-        structure,
-        param,
-        matrix if nbl_disp2 is None else c6,
-        pairs=shifts if nbl_disp2 is None else nbl_disp2,
-        damping=damping.two,
+    d3 = D3Model(
         rvdw_table=rvdw_table,
         r4r2_table=r4r2_table,
         cutoff=cutoff,
+        max_triples=max_triples,
         checkpoint=checkpoint,
     )
+    if pairs is None:
+        pairs = DensePairs()
+    param, damping, pairs = d3._prepare(structure, param, damping, pairs)
 
+    if isinstance(pairs, DensePairs):
+        c6 = _matrix(c6)
+
+    energy = d3.dispersion2(structure, param, c6, pairs.disp2, damping.two)
     if damping.three is not None:
-        # Not added in place: under `vmap` over `s9`, only the three-body
-        # term is batched, and the two-body energy cannot take its batch
-        # dimension.
-        energy = energy + dispersion3(
-            structure,
-            param,
-            matrix if nbl_disp3 is None else c6,
-            pairs=shifts if nbl_disp3 is None else nbl_disp3,
-            damping=damping.three,
-            rvdw_table=rvdw_table,
-            r4r2_table=r4r2_table,
-            cutoff=cutoff,
-            max_triples=max_triples,
-            checkpoint=checkpoint,
+        energy = energy + d3.dispersion3(
+            structure, param, c6, pairs.disp3, damping.three
         )
-
     return energy
 
 
@@ -647,7 +655,7 @@ def dispersion2(
     param: Param,
     c6: Tensor | AtomicC6,
     *,
-    pairs: Pairs = None,
+    pairs: PeriodicShifts | NeighborList | None = None,
     damping: TwoBodyDamping | None = None,
     rvdw_table: Tensor | TableFunction | None = None,
     r4r2_table: Tensor | TableFunction | None = None,
@@ -660,7 +668,7 @@ def dispersion2(
     Densely, every atom of a cell is paired with every periodic image of
     every atom within ``cutoff.disp2``, including the images of the atom
     itself, which takes ``O(nat**2 * n_shift)`` memory; over a neighbour
-    list, see :func:`tad_dftd3.sparse.dispersion2_sparse`.
+    list, see :func:`tad_dftd3.twobody.dispersion2_sparse`.
 
     Parameters
     ----------
@@ -669,13 +677,11 @@ def dispersion2(
     param : DampingParam | Mapping[str, Tensor | float]
         DFT-D3 damping parameters.
     c6 : Tensor | AtomicC6
-        Atomic C6 dispersion coefficients, as the ``(..., nat, nat)`` matrix
-        or factored per atom (:class:`~tad_dftd3.model.AtomicC6`, as from
-        :meth:`D3Model.factored_c6`). Over a neighbour list, the factored
-        form takes no memory quadratic in the number of atoms.
+        Atomic C6 dispersion coefficients, see :func:`dispersion`.
     pairs : PeriodicShifts | NeighborList | None, optional
-        How the pairs are enumerated, see the module docstring. Built at
-        least at ``cutoff.disp2``.
+        How the pairs are enumerated, see the module docstring: ``None`` for
+        all pairs of a molecule, the shifts of a cell, or a neighbour list,
+        built at least at ``cutoff.disp2``.
     damping : TwoBodyDamping | None, optional
         The damping. Defaults to the two-body part of
         :func:`default_damping` of `param`.
@@ -703,7 +709,8 @@ def dispersion2(
     Raises
     ------
     ValueError
-        If `pairs` does not match `structure` or does not cover the cutoff.
+        If `pairs` does not match `structure` or does not cover the cutoff,
+        or `structure` is a periodic cell and `pairs` is ``None``.
     """
     param = as_damping_param(param)
     if damping is None:
@@ -736,150 +743,9 @@ def dispersion2(
     )
 
 
-def _dispersion2_dense(
-    structure: Structure,
-    param: DampingParam,
-    c6: Tensor,
-    shifts: PeriodicShifts | None,
-    *,
-    damping: TwoBodyDamping,
-    rvdw_table: Tensor | TableFunction | None,
-    r4r2_table: Tensor | TableFunction | None,
-    cutoff: float,
-    width: float,
-) -> Tensor:
-    """
-    Two-body energy over all pairs of a molecule, ``(..., nat, nat)``, or of
-    a cell with every periodic image, ``(..., nat, nat, n_shift)``.
-    """
-    if shifts is not None:
-        # Also rejects shifts for a molecule, which would be ignored.
-        shifts.check_compatible(structure, cutoff)
-
-    numbers, positions = structure.numbers, structure.positions
-    rvdw = element_table(rvdw_table, "rvdw_table", positions)
-    r4r2 = element_table(r4r2_table, "r4r2_table", positions)
-
-    # Padding atoms look up the dummy entry 0 of the tables, which is zero,
-    # and a damping divides by `r4r2` (its gradient of `sqrt(qq)` would be
-    # infinite), the radius and the atomic number. Masking only the output
-    # does not help (0 * inf = NaN), so the inputs are replaced by ones too,
-    # as are the distances, and masked below.
-    r4r2_atom = _nonzero(r4r2[numbers])
-    qq = 3 * r4r2_atom.unsqueeze(-1) * r4r2_atom.unsqueeze(-2)
-    rvdw_pairs = _nonzero(rvdw[numbers.unsqueeze(-1), numbers.unsqueeze(-2)])
-    znum = _nonzero(numbers.unsqueeze(-1) + numbers.unsqueeze(-2))
-    znum = znum.to(positions.dtype)
-
-    # the damping radius of D3 (and D4) for the dampings ported from dftd
-    rdamp = torch.sqrt(qq)
-
-    if structure.lattice is None:
-        distances, keep = _molecular_distances(numbers, positions, cutoff)
-        pairs = PairData(distances, qq, c6, rvdw_pairs, znum, rdamp)
-    else:
-        if shifts is None:
-            # `Structure` fills in a mask whenever it has a lattice.
-            assert structure.periodic is not None
-            shifts = build_periodic_shifts(
-                structure.lattice, structure.periodic, cutoff
-            )
-        distances, keep = _periodic_distances(structure, shifts, cutoff)
-
-        # One entry per pair and image, all with the pair's values.
-        pairs = PairData(
-            distances,
-            qq.unsqueeze(-1),
-            c6.unsqueeze(-1),
-            rvdw_pairs.unsqueeze(-1),
-            znum.unsqueeze(-1),
-            rdamp.unsqueeze(-1),
-        )
-
-    kernel = damping(pairs, param)
-    if width > 0.0:  # a static choice, the hard cutoff needs no switch
-        kernel = smooth_cutoff(distances, cutoff, width) * kernel
-    kernel = torch.where(keep, kernel, torch.zeros_like(kernel))
-
-    if structure.lattice is not None:
-        # C6 is the same for every image of a pair, so the damped terms are
-        # summed over the images first and multiplied per pair.
-        kernel = kernel.sum(dim=-1)
-
-    return -0.5 * torch.sum(c6 * kernel, dim=-1)
-
-
-def _nonzero(x: Tensor) -> Tensor:
-    """`x`, with ones in place of zeros."""
-    return torch.where(x != 0, x, torch.ones_like(x))
-
-
 def _matrix(c6: Tensor | AtomicC6) -> Tensor:
     """The ``(..., nat, nat)`` C6 matrix, which the dense terms need."""
     return c6.dense() if isinstance(c6, AtomicC6) else c6
-
-
-def _molecular_distances(
-    numbers: Tensor, positions: Tensor, cutoff: float
-) -> tuple[Tensor, Tensor]:
-    """
-    Distances between all atoms of a molecule, ``(..., nat, nat)``, and
-    which of them are pairs within `cutoff`.
-    """
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
-
-    mask = real_pairs(numbers, mask_diagonal=True)
-    distances = torch.where(
-        mask,
-        storch.cdist(positions, positions, p=2),
-        torch.tensor(torch.finfo(positions.dtype).eps, **dd),
-    )
-
-    keep = mask * (distances <= cutoff)
-    return distances, keep
-
-
-def _periodic_distances(
-    cell: Structure, shifts: PeriodicShifts, cutoff: float
-) -> tuple[Tensor, Tensor]:
-    """
-    Distances from every atom of a cell to every periodic image of every
-    atom, ``(..., nat, nat, n_shift)``, and which of them are pairs within
-    `cutoff`. Entry ``(i, j, image)`` is the distance from atom ``i`` to
-    that image of atom ``j``.
-
-    Differentiable in the positions and the lattice to any order: the shift
-    table is integer data, and folding into the central cell only adds
-    whole lattice vectors.
-    """
-    assert cell.lattice is not None and cell.periodic is not None
-
-    # The same images as the coordination number of tad-mctc: the atoms
-    # folded into the central cell (which the shifts are built for, as in
-    # s-dftd3), the Cartesian translation of each image, and which
-    # `(i, j, image)` entries are pairs.
-    images = _periodic_images(
-        cell.numbers, cell.positions, cell.lattice, shifts.shifts, cell.periodic
-    )
-    assert images.translations is not None
-    positions = images.positions
-
-    # (..., nat, nat, 3): entry `(i, j)` points from atom `i` to atom `j`
-    pair_vectors = positions.unsqueeze(-3) - positions.unsqueeze(-2)
-
-    # (..., nat, nat, n_shift, 3)
-    image_translations = images.translations[..., None, None, :, :]
-    image_vectors = pair_vectors.unsqueeze(-2) + image_translations
-    distance_squared = torch.sum(image_vectors * image_vectors, dim=-1)
-
-    keep = images.valid & (distance_squared <= cutoff * cutoff)
-
-    # Replaced before the square root, not after: an atom with itself at
-    # the zero shift has a distance of zero, where the derivative of the
-    # square root is infinite and would turn the masked gradient into NaN.
-    distances = torch.sqrt(torch.where(keep, distance_squared, 1.0))
-
-    return distances, keep
 
 
 def dispersion3(
@@ -887,7 +753,7 @@ def dispersion3(
     param: Param,
     c6: Tensor | AtomicC6,
     *,
-    pairs: Pairs | TripleList = None,
+    pairs: TermPairs = None,
     damping: ThreeBodyDamping = ZeroThreeBodyD3(),
     rvdw_table: Tensor | TableFunction | None = None,
     r4r2_table: Tensor | TableFunction | None = None,
@@ -897,9 +763,9 @@ def dispersion3(
 ) -> Tensor:
     """
     Three-body dispersion term, the Axilrod-Teller-Muto term. Evaluated by
-    one of :func:`tad_dftd3.damping.dispersion_atm` (molecule),
-    :func:`tad_dftd3.damping.dispersion_atm_periodic` (cell) or
-    :func:`tad_dftd3.sparse.dispersion_atm_sparse` (neighbour list).
+    one of :func:`tad_dftd3.threebody.dispersion_atm` (molecule),
+    :func:`tad_dftd3.threebody.dispersion_atm_periodic` (cell) or
+    :func:`tad_dftd3.threebody.dispersion_atm_sparse` (neighbour list).
 
     Parameters
     ----------
@@ -908,13 +774,11 @@ def dispersion3(
     param : DampingParam | Mapping[str, Tensor | float]
         DFT-D3 damping parameters.
     c6 : Tensor | AtomicC6
-        Atomic C6 dispersion coefficients, as the ``(..., nat, nat)`` matrix
-        or factored per atom (:class:`~tad_dftd3.model.AtomicC6`, as from
-        :meth:`D3Model.factored_c6`). Over a neighbour list, the factored
-        form takes no memory quadratic in the number of atoms.
+        Atomic C6 dispersion coefficients, see :func:`dispersion`.
     pairs : PeriodicShifts | NeighborList | TripleList | None, optional
-        How the triples are enumerated, see the module docstring. Built at
-        least at ``cutoff.disp3``.
+        How the triples are enumerated, see the module docstring: ``None``
+        for all triples of a molecule, the shifts of a cell, a neighbour
+        list or its triangles, built at least at ``cutoff.disp3``.
     damping : ThreeBodyDamping, optional
         The damping, called for every triple. Defaults to zero damping.
     rvdw_table : Tensor | TableFunction | None, optional
@@ -923,7 +787,7 @@ def dispersion3(
     r4r2_table : Tensor | TableFunction | None, optional
         r⁴ over r² expectation values per element, of shape ``(119,)``, or
         ``None`` for :func:`tad_dftd3.data.R4R2`. Both tables give the radii
-        of the pairs, see :func:`tad_dftd3.damping.pair_radii`.
+        of the pairs, see :func:`tad_dftd3.pairvalues.pair_radii`.
     cutoff : Cutoff, optional
         Real-space cutoffs, of which `disp3` and `width3` are used, see
         :func:`dispersion2`. A triple is scaled by the switch of each of its
@@ -946,7 +810,8 @@ def dispersion3(
     Raises
     ------
     ValueError
-        If `pairs` does not match `structure` or does not cover the cutoff.
+        If `pairs` does not match `structure` or does not cover the cutoff,
+        or `structure` is a periodic cell and `pairs` is ``None``.
     """
     param = as_damping_param(param)
     cut, width = cutoff.disp3, cutoff.width3
@@ -966,8 +831,8 @@ def dispersion3(
             checkpoint=checkpoint,
         )
 
-    # Shifts for a molecule are rejected there.
-    if structure.lattice is not None or pairs is not None:
+    # Shifts for a molecule are rejected there, and so is a cell without.
+    if isinstance(pairs, PeriodicShifts):
         return dispersion_atm_periodic(
             structure,
             _matrix(c6),

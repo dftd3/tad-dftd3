@@ -24,10 +24,10 @@ from tad_mctc import Structure
 from tad_mctc.batch import pack
 from tad_mctc.typing import DD
 
-from tad_dftd3 import dftd3
+from tad_dftd3 import Cutoff, dftd3
 
 from ..conftest import DEVICE
-from ..utils import load_sample
+from ..utils import load_sample, pairs_for
 
 tol = 1e-8
 
@@ -126,3 +126,25 @@ def test_batch(dtype: torch.dtype, source: tuple[str, str]) -> None:
     pos.grad.data.zero_()
 
     assert not torch.isnan(grad_backward).any(), "Gradient contains NaN values"
+
+
+@pytest.mark.grad
+@pytest.mark.parametrize("sparse", [False, True])
+def test_param_zero_damping_float32(sparse: bool) -> None:
+    """The masked diagonal must not overflow `(rs6 * r0 / r)**14`."""
+    from tad_dftd3.damping import Damping, DampingParam, ZeroTwoBody
+
+    dd: DD = {"device": DEVICE, "dtype": torch.float}
+    nums, pos = load_sample("mb16_43", "01", dd)
+
+    s8 = torch.tensor(0.722, **dd, requires_grad=True)
+    rs6 = torch.tensor(1.217, **dd, requires_grad=True)
+    par = DampingParam(s8=s8, rs6=rs6)
+    structure = Structure(numbers=nums, positions=pos)
+    pairs = pairs_for(structure, Cutoff(), sparse)
+    energy = dftd3(structure, par, damping=Damping(ZeroTwoBody()), pairs=pairs)
+    energy.sum().backward()
+
+    for g in (s8.grad, rs6.grad):
+        assert g is not None
+        assert not torch.isnan(g).any(), "Gradient contains NaN values"

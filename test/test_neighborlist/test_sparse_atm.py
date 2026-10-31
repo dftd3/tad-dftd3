@@ -26,26 +26,25 @@ import pytest
 import torch
 from tad_mctc import Structure
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.neighbor.images import build_periodic_shifts
-from tad_mctc.neighbor.list import (
-    NeighborList,
-    build_neighborlist,
-    build_neighborlists,
-)
+from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.typing import DD
 
 from tad_dftd3 import DampingParam, dftd3
 from tad_dftd3 import disp as disp_module
-from tad_dftd3 import sparse as sparse_module
+from tad_dftd3 import threebody
 from tad_dftd3.cutoff import Cutoff
-from tad_dftd3.damping import dispersion_atm, dispersion_atm_periodic
 from tad_dftd3.model import AtomicC6
-from tad_dftd3.sparse import dispersion_atm_sparse
+from tad_dftd3.pairs import DensePairs, SparsePairs
+from tad_dftd3.threebody import (
+    dispersion_atm,
+    dispersion_atm_periodic,
+    dispersion_atm_sparse,
+)
 
-from ..cells import TRICLINIC, cells, param_on, random_cell
+from ..cells import TRICLINIC, cells, param_atm_on, random_cell
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom
-from ..utils import load_structure
+from ..utils import load_structure, shifts_of
 
 # a cutoff below the default, which is what makes the sparse term pay off
 cutoff = Cutoff(cn=15.0, disp2=20.0, disp3=12.0)
@@ -62,8 +61,9 @@ def _molecule(source: tuple[str, str]) -> Structure:
     return load_structure(*source, DD64)
 
 
-def _param() -> dict[str, torch.Tensor | float]:
-    return {**param_on(DD64), "s9": torch.tensor(1.0, **DD64)}
+def _wider(skin: float) -> Cutoff:
+    """`cutoff`, with the three-body term reaching `skin` further."""
+    return Cutoff(cn=cutoff.cn, disp2=cutoff.disp2, disp3=cutoff.disp3 + skin)
 
 
 @pytest.mark.parametrize(
@@ -71,11 +71,11 @@ def _param() -> dict[str, torch.Tensor | float]:
 )
 def test_matches_dense(source: tuple[str, str]) -> None:
     structure = _molecule(source)
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -86,31 +86,21 @@ def test_batch_matches_dense() -> None:
             _molecule(("other", "C6H5I-CH3SH")),
         ]
     )
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
-    assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
-
-
-def test_fully_sparse_matches_dense() -> None:
-    structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
-
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
 def test_wide_list_matches_dense() -> None:
     structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3 + 4.0, skin=1.0)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, _wider(4.0), skin=1.0)
 
     dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -123,9 +113,7 @@ def test_chunked_gradient_matches_dense(
     nat = structure.numbers.shape[-1]
     nbl = build_neighborlist(structure, cutoff.disp3)
     gen = torch.Generator().manual_seed(0)
-    c6 = torch.rand(
-        nat, nat, generator=gen, dtype=torch.double, device="cpu"
-    )
+    c6 = torch.rand(nat, nat, generator=gen, dtype=torch.double, device="cpu")
     c6 = c6 + 1.0
     c6 = (0.5 * (c6 + c6.T)).to(DEVICE)  # C6 of a pair is symmetric
 
@@ -154,11 +142,11 @@ def test_chunked_gradient_matches_dense(
 )
 def test_cell_matches_dense(name: str) -> None:
     structure = cells[name].to(DEVICE)
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
 
     # the three-body term itself, and not only through the energy
@@ -170,27 +158,12 @@ def test_cell_matches_dense(name: str) -> None:
 @pytest.mark.parametrize("skin", [0.0, 1.5])
 def test_cell_matches_reference(skin: float) -> None:
     structure = cells["periodic_triclinic"].to(DEVICE)
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3 + skin, skin=skin)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, _wider(skin), skin=skin)
 
     ref = reference_energy_per_atom(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(ref.cpu(), abs=tol, rel=0) == sparse.cpu()
-
-
-def test_cell_mixed_with_shifts() -> None:
-    """Dense shifts for the pair terms, a list for the three-body term."""
-    structure = cells["urea"].to(DEVICE)
-    assert structure.lattice is not None and structure.periodic is not None
-    p = _param()
-    shifts = build_periodic_shifts(
-        structure.lattice, structure.periodic, max(cutoff.cn, cutoff.disp2)
-    )
-    nbl = build_neighborlist(structure, cutoff.disp3)
-
-    dense = dftd3(structure, p, cutoff=cutoff)
-    mixed = dftd3(structure, p, cutoff=cutoff, shifts=shifts, nbl_disp3=nbl)
-    assert pytest.approx(dense.cpu(), abs=tol, rel=0) == mixed.cpu()
 
 
 def test_cell_batch_matches_dense() -> None:
@@ -202,11 +175,11 @@ def test_cell_batch_matches_dense() -> None:
             random_cell(TRICLINIC, 3, DD64, seed=4),
         ]
     )
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
 
 
@@ -220,11 +193,11 @@ def test_cell_batch_shared_lattice() -> None:
         positions=torch.stack([first.positions, second.positions]),
         lattice=first.lattice,
     )
-    p = _param()
-    nbl = build_neighborlist(batch, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(batch, cutoff)
 
-    dense = dftd3(batch, p, cutoff=cutoff)
-    sparse = dftd3(batch, p, cutoff=cutoff, nbl_disp3=nbl)
+    dense = dftd3(batch, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(batch, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
 
 
@@ -234,22 +207,22 @@ def test_cell_batch_shared_lattice() -> None:
 def test_low_dimensional_matches_dense(periodic: list[bool]) -> None:
     mask = torch.tensor(periodic, device=DEVICE)
     structure = random_cell(TRICLINIC, 4, DD64, seed=5, periodic=mask)
-    p = _param()
-    nbl = build_neighborlist(structure, cutoff.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
 
 
 def test_cell_smooth_cutoff_matches_dense() -> None:
     cut = Cutoff(cn=15.0, disp2=20.0, disp3=12.0, width3=4.0)
     structure = cells["periodic_triclinic"].to(DEVICE)
-    p = _param()
-    nbl = build_neighborlist(structure, cut.disp3)
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cut)
 
-    dense = dftd3(structure, p, cutoff=cut)
-    sparse = dftd3(structure, p, cutoff=cut, nbl_disp3=nbl)
+    dense = dftd3(structure, p, cutoff=cut, pairs=DensePairs())
+    sparse = dftd3(structure, p, cutoff=cut, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
 
 
@@ -264,11 +237,11 @@ def test_cell_gradient_and_strain_match_dense(
     nat = structure.numbers.shape[-1]
     nbl = build_neighborlist(structure, cutoff.disp3)
     gen = torch.Generator().manual_seed(0)
-    c6 = torch.rand(
-        nat, nat, generator=gen, dtype=torch.double, device="cpu"
-    )
+    c6 = torch.rand(nat, nat, generator=gen, dtype=torch.double, device="cpu")
     c6 = c6 + 1.0
     c6 = (0.5 * (c6 + c6.T)).to(DEVICE)
+
+    shifts = shifts_of(structure, cutoff.disp3)
 
     def grads(sparse: bool) -> tuple[torch.Tensor, torch.Tensor]:
         pos = structure.positions.clone().requires_grad_(True)
@@ -286,7 +259,7 @@ def test_cell_gradient_and_strain_match_dense(
             )
         else:
             energy = dispersion_atm_periodic(
-                moved, c6, ATM, cutoff=cutoff.disp3
+                moved, c6, ATM, shifts, cutoff=cutoff.disp3
             )
         grad_pos, grad_lat = torch.autograd.grad(energy.sum(), (pos, lat))
         return grad_pos, grad_lat
@@ -297,41 +270,29 @@ def test_cell_gradient_and_strain_match_dense(
         assert pytest.approx(d.cpu(), abs=1e-12, rel=0) == s.cpu()
 
 
-def test_list_takes_the_place_of_shifts() -> None:
+def test_dense_pairs_built_beforehand() -> None:
     """
-    `shifts` serve the terms without a list: with lists for the pairs, only
-    the dense three-body term, and with `sparse`, which builds a list for
-    the three-body term too, none.
+    Dense pairs built beforehand, one shift table per term at its own
+    cutoff, give the energy of the shifts built on each call; shifts too
+    short for a term are rejected.
     """
     structure = cells["urea"].to(DEVICE)
-    assert structure.lattice is not None and structure.periodic is not None
-    p = _param()
-    ref = dftd3(structure, p, cutoff=cutoff)
+    p = param_atm_on(DD64)
+    ref = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+
+    pairs = DensePairs.build(structure, cutoff)
+    energy = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
+    assert pytest.approx(ref.cpu(), abs=tol) == energy.cpu()
 
     # too short for the coordination number and the two-body term
-    shifts = build_periodic_shifts(
-        structure.lattice, structure.periodic, cutoff.disp3
-    )
+    short = pairs.disp3
     with pytest.raises(ValueError, match="cutoff"):
-        dftd3(structure, p, cutoff=cutoff, shifts=shifts)
-
-    nbl_cn, nbl_disp2 = build_neighborlists(
-        structure, (cutoff.cn, cutoff.disp2)
-    )
-    energy = dftd3(
-        structure,
-        p,
-        cutoff=cutoff,
-        shifts=shifts,
-        nbl_cn=nbl_cn,
-        nbl_disp2=nbl_disp2,
-    )
-    assert pytest.approx(ref.cpu(), abs=tol) == energy.cpu()
-
-    # too short for every term
-    short = build_periodic_shifts(structure.lattice, structure.periodic, 5.0)
-    energy = dftd3(structure, p, cutoff=cutoff, shifts=short, sparse=True)
-    assert pytest.approx(ref.cpu(), abs=tol) == energy.cpu()
+        dftd3(
+            structure,
+            p,
+            cutoff=cutoff,
+            pairs=DensePairs(cn=short, disp2=short, disp3=short),
+        )
 
 
 def test_checkpoint_gradient_matches_dense(
@@ -363,16 +324,14 @@ def test_checkpoint_gradient_matches_dense(
         counting("pairs", torch.utils.checkpoint.checkpoint),
     )
     monkeypatch.setattr(
-        sparse_module,
+        threebody,
         "_torch_checkpoint",
-        counting("triples", sparse_module._torch_checkpoint),
+        counting("triples", threebody._torch_checkpoint),
     )
 
     structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = _param()
-    nbl_cn, nbl_disp2, nbl_disp3 = build_neighborlists(
-        structure, (cutoff.cn, cutoff.disp2, cutoff.disp3)
-    )
+    p = param_atm_on(DD64)
+    pairs = SparsePairs.build(structure, cutoff)
 
     def grad(sparse: bool) -> torch.Tensor:
         pos = structure.positions.clone().requires_grad_(True)
@@ -382,9 +341,7 @@ def test_checkpoint_gradient_matches_dense(
                 moved,
                 p,
                 cutoff=cutoff,
-                nbl_cn=nbl_cn,
-                nbl_disp2=nbl_disp2,
-                nbl_disp3=nbl_disp3,
+                pairs=pairs,
                 max_triples=50,
                 checkpoint=True,
             )
@@ -397,7 +354,7 @@ def test_checkpoint_gradient_matches_dense(
     def n_chunks(nbl: NeighborList) -> int:
         return -(-max(nbl.idx_i.shape[0], 1) // chunk)
 
-    assert calls["pairs"] == n_chunks(nbl_cn) + n_chunks(nbl_disp2)
+    assert calls["pairs"] == n_chunks(pairs.cn) + n_chunks(pairs.disp2)
     assert calls["triples"] > 1
 
 
@@ -421,13 +378,13 @@ def test_no_triples_keeps_graph() -> None:
 def test_sparse_builds_three_body_list(
     monkeypatch: pytest.MonkeyPatch, periodic: bool
 ) -> None:
-    """With `sparse`, no term is dense, the three-body term included."""
+    """With sparse pairs, no term is dense, the three-body term included."""
     if periodic:
         structure = cells["urea"].to(DEVICE)
     else:
         structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = _param()
-    dense = dftd3(structure, p, cutoff=cutoff)
+    p = param_atm_on(DD64)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
 
     def fail(*_: Any, **__: Any) -> Any:
         raise AssertionError("dense three-body term")
@@ -435,7 +392,8 @@ def test_sparse_builds_three_body_list(
     monkeypatch.setattr(disp_module, "dispersion_atm", fail)
     monkeypatch.setattr(disp_module, "dispersion_atm_periodic", fail)
 
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    pairs = SparsePairs.build(structure, cutoff)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -448,7 +406,7 @@ def test_c6_matrix_only_for_dense_terms(
     full size per chunk.
     """
     structure = _molecule(("other", "C6H5I-CH3SH"))
-    p = _param()
+    p = param_atm_on(DD64)
 
     calls: list[int] = []
     dense = AtomicC6.dense
@@ -463,5 +421,6 @@ def test_c6_matrix_only_for_dense_terms(
     assert len(calls) == 1
 
     calls.clear()
-    dftd3(structure, p, cutoff=cutoff, sparse=True)
+    pairs = SparsePairs.build(structure, cutoff)
+    dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert len(calls) == 0

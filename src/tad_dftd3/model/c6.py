@@ -75,7 +75,8 @@ call is the only place this ever needs checking.
 
 `factored_c6` stops before the closing GEMM: its :class:`AtomicC6` holds the
 per-atom factors, linear in ``nat``, and gives the C6 of single pairs, which
-is what the sum over a neighbour list needs (see :mod:`tad_dftd3.sparse`).
+is what the sum over a neighbour list needs (see
+:func:`tad_dftd3.twobody.dispersion2_sparse`).
 """
 
 from __future__ import annotations
@@ -269,9 +270,11 @@ def _reference_width(reference: Reference, elements: Tensor) -> int:
     block = reference.c6[elements.unsqueeze(-1), elements]
     used = (block != 0).flatten(0, 1).any(0)
     used = used.any(0) | used.any(1)
-    if not bool(used.any()):
-        return 1
-    return int(used.nonzero().max()) + 1
+
+    # One host read: the 1-based position of the last used reference (0 if
+    # none is), instead of `.any()` followed by `.nonzero().max()`.
+    last = torch.arange(1, nref + 1, device=used.device) * used
+    return max(int(last.max()), 1)
 
 
 def _factors(

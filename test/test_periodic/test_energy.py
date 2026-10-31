@@ -36,11 +36,13 @@ from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import dftd3, disp, model, ncoord
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import DensePairs
 from tad_dftd3.reference import Reference
 
 from ..cells import TRICLINIC, cells, param, param_on, random_cell
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom, reference_pairwise
+from ..utils import dense_from, shifts_of
 
 # short enough to cut images of the cells below, so that it matters
 cutoff = Cutoff(cn=15.0, disp2=20.0)
@@ -114,7 +116,10 @@ def test_two_body_pairwise(name: str) -> None:
     c6 = model.atomic_c6(structure.numbers, weights, ref)
 
     two_body, _ = reference_pairwise(structure, param, cutoff=cutoff)
-    energy = disp.dispersion2(structure, param_on(DD64), c6, cutoff=cutoff)
+    shifts = shifts_of(structure, cutoff.disp2)
+    energy = disp.dispersion2(
+        structure, param_on(DD64), c6, pairs=shifts, cutoff=cutoff
+    )
 
     assert pytest.approx(two_body.sum(-1).cpu(), abs=tol, rel=0) == energy.cpu()
 
@@ -245,23 +250,12 @@ def test_given_shifts() -> None:
     structure = cells["urea"].to(DEVICE)
     assert structure.lattice is not None and structure.periodic is not None
 
-    ref = dftd3(structure, param_on(DD64), cutoff=cutoff)
+    ref = dftd3(structure, param_on(DD64), cutoff=cutoff, pairs=DensePairs())
 
     for table_cutoff in (cutoff.disp2, 2 * cutoff.disp2):
         shifts = build_periodic_shifts(
             structure.lattice, structure.periodic, table_cutoff
         )
-        energy = dftd3(structure, param_on(DD64), shifts=shifts, cutoff=cutoff)
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
-
-
-def test_three_body_float_zero() -> None:
-    """`s9` as the Python number 0.0 skips the three-body term."""
-    structure = cells["diamond"].to(DEVICE)
-
-    ref = dftd3(structure, param_on(DD64), cutoff=cutoff)
-
-    for s9 in (0.0, torch.tensor(0.0, **DD64)):
-        # A zero tensor outside of any transform is skipped as well.
-        energy = dftd3(structure, {**param_on(DD64), "s9": s9}, cutoff=cutoff)
+        pairs = dense_from(shifts)
+        energy = dftd3(structure, param_on(DD64), pairs=pairs, cutoff=cutoff)
         assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()

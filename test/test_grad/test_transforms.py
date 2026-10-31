@@ -46,8 +46,12 @@ names: list[tuple[tuple[str, str], tuple[str, str]]] = [
 def setup(
     dtype: torch.dtype,
     names: tuple[tuple[str, str], tuple[str, str]],
-    s9: float,
+    s9: float | None,
 ) -> tuple[Tensor, Tensor, list[Tensor], list[Tensor], dict[str, Tensor]]:
+    """
+    A padded batch, its samples, and the parameters. Without `s9` there is
+    no three-body term; a tensor `s9` always has it, whatever its value.
+    """
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     nums = [load_sample(*src, dd)[0] for src in names]
@@ -56,10 +60,11 @@ def setup(
     param = {
         "s6": torch.tensor(1.00000000, **dd),
         "s8": torch.tensor(0.78981345, **dd),
-        "s9": torch.tensor(s9, **dd),
         "a1": torch.tensor(0.49484001, **dd),
         "a2": torch.tensor(5.73083694, **dd),
     }
+    if s9 is not None:
+        param["s9"] = torch.tensor(s9, **dd)
     return pack(nums), pack(pos), nums, pos, param
 
 
@@ -73,9 +78,9 @@ def per_sample(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 def test_vmap_energy(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None
 ) -> None:
     numbers, positions, nums, pos, param = setup(torch.double, names, s9)
 
@@ -90,10 +95,10 @@ def test_vmap_energy(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 @pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
 def test_vmap_jac(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float, jac: str
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None, jac: str
 ) -> None:
     numbers, positions, nums, pos, param = setup(torch.double, names, s9)
     jacfn = getattr(torch.func, jac)
@@ -110,9 +115,9 @@ def test_vmap_jac(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 def test_jacrev_jacfwd_single(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None
 ) -> None:
     """Forward and reverse mode agree on a single geometry."""
     _, _, nums, pos, param = setup(torch.double, names, s9)
@@ -128,10 +133,10 @@ def test_jacrev_jacfwd_single(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 @pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
 def test_jac_of_vmap(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float, jac: str
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None, jac: str
 ) -> None:
     """`jac(vmap(...))` over the whole batch (outer derivative)."""
     numbers, positions, nums, pos, param = setup(torch.double, names, s9)
@@ -151,12 +156,12 @@ def test_jac_of_vmap(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 @pytest.mark.parametrize("outer", ["jacrev", "jacfwd"])
 @pytest.mark.parametrize("inner", ["jacrev", "jacfwd"])
 def test_vmap_hessian(
     names: tuple[tuple[str, str], tuple[str, str]],
-    s9: float,
+    s9: float | None,
     outer: str,
     inner: str,
 ) -> None:
@@ -182,7 +187,7 @@ def test_vmap_hessian(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 # Forward mode over the (Z, Z) `rvdw` table pushes ~10⁴ tangents.
 @pytest.mark.parametrize(
     "jac, name",
@@ -196,7 +201,7 @@ def test_vmap_hessian(
 )
 def test_vmap_jac_table(
     names: tuple[tuple[str, str], tuple[str, str]],
-    s9: float,
+    s9: float | None,
     jac: str,
     name: str,
 ) -> None:
@@ -245,9 +250,9 @@ def test_vmap_jac_table(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 def test_vmap_jacrev_changed_cutoff(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None
 ) -> None:
     """
     `vmap(jacrev)` with cutoffs short enough to cut pairs and triples of
@@ -277,9 +282,9 @@ def test_vmap_jacrev_changed_cutoff(
 
 
 @pytest.mark.parametrize("names", names)
-@pytest.mark.parametrize("s9", [0.0, 1.0])
+@pytest.mark.parametrize("s9", [None, 1.0])
 def test_vmap_structure(
-    names: tuple[tuple[str, str], tuple[str, str]], s9: float
+    names: tuple[tuple[str, str], tuple[str, str]], s9: float | None
 ) -> None:
     """
     `vmap` directly over a padded batch of `Structure`s, and derivatives by

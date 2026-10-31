@@ -13,29 +13,31 @@ Bohr), single or batched.
 
 Molecules, batches and periodic cells are supported (a `Structure` with a
 `lattice`), including the three-body (ATM) term, which for a cell sums over
-an atom of the cell with two images, like s-dftd3. Each of the coordination
-number, the two-body term and the ATM term has a dense path (all pairs, and
-for a cell every periodic image from `PeriodicShifts`) and a sparse path over a pre-built
-`tad_mctc.neighbor.list.NeighborList` (`dftd3(..., sparse=True)`, or
-`nbl_cn`/`nbl_disp2`/`nbl_disp3` on `dftd3`/`dispersion`; one `pairs` argument
-on `dispersion2`/`dispersion3`). A list given for a term takes the place of
-`shifts` for that term. `sparse=True` builds every missing list in one shared
-search, the ATM one too if the damping has a three-body part: its triples
-grow as `cutoff**6`, but the dense molecular ATM is O(nat³) whatever the
-cutoff. `D3Model` passes C6 factored per atom (`model.AtomicC6`) and builds
-the `(nat, nat)` matrix only for the dense terms: over a list, a lookup in a
-matrix that needs a gradient creates one of its full size per chunk in the
-backward pass, so the sparse kernels take `pair(i, j)` (they still accept a
-matrix from a direct caller).
-The sparse ATM term runs over the triangles of its list, tad-mctc's
-`TripleList` (re-exported as `sparse.TripleList`): each triple holds its three
-sides as slots of the list, so distance, C6 and radii are formed once per
-pair, not per triple side (about 3x faster per MD step, eagerly, than
-recomputing them per triple). Given a
-list, the term builds them when called (data dependent); built once with
-`TripleList.from_neighborlist(nbl)`, they take the list's place in
-`nbl_disp3`/`pairs`, are reused while the list is not stale, and are
-fixed-shape for `fullgraph`/`vmap`.
+an atom of the cell with two images, like s-dftd3. How the pairs of each
+term (coordination number `cn`, two-body `disp2`, ATM `disp3`) are
+enumerated is one `pairs.Pairs` value (see `CONTEXT.md`), the analogue of
+s-dftd3's `get_lattice_points`, built eagerly before the energy and either
+`DensePairs` (all pairs; for a cell one `PeriodicShifts` per term at its own
+cutoff) or `SparsePairs` (one `NeighborList` per term from one shared search,
+and for `disp3` the `TripleList` of its list), never mixed. `dftd3`/
+`D3Model`/`dispersion` take it as `pairs` (default: sparse for a cell,
+dense for a molecule, built per call); `dispersion2`/`dispersion3` take one
+entry (`TermPairs`) and dispatch on its type. Nothing in `pairs.py` is
+D3-specific: it is meant to be shared with D4. `SparsePairs.build` uses
+tad-mctc's `build_neighborlists` for its `stage` hook (the CLI
+timer). The triples grow as `cutoff**6`, but the dense molecular ATM is
+O(nat³) whatever the cutoff. `D3Model` passes C6 factored per atom
+(`model.AtomicC6`) and builds the `(nat, nat)` matrix only for dense pairs:
+over a list, a lookup in a matrix that needs a gradient creates one of its
+full size per chunk in the backward pass, so the sparse kernels take
+`pair(i, j)` (they still accept a matrix from a direct caller).
+The sparse ATM term runs over the triangles of its list: each triple holds
+its three sides as slots of the list, so distance, C6 and radii are formed
+once per pair, not per triple side (about 3x faster per MD step, eagerly,
+than recomputing them per triple). Built with the pairs, they are reused
+while `SparsePairs.stale` is false and are fixed-shape for
+`fullgraph`/`vmap`; `dispersion3` also accepts a bare list from a direct
+caller and builds them when called.
 Sparse and dense must agree; `test/test_neighborlist/` checks
 that, split into sparse molecular / periodic / ATM like tad-mctc's tests.
 
@@ -55,8 +57,13 @@ Everything in this package must be compatible with `torch.func.vmap`,
   that must be traced; Dynamo cannot trace `Node.replace`, nor methods like
   `dict.items()` on class-level dicts (use tuples).
 - Data-dependent work, such as building periodic image shifts or neighbour
-  lists, happens eagerly outside the graph and is passed in
-  (`shifts`, `nbl_*`).
+  lists, happens eagerly outside the graph and is passed in (`pairs`). Only
+  the pairs builds (`DensePairs.build`/`fill`, `SparsePairs.build`) call
+  `build_periodic_shifts`; `D3Model` fills missing dense shifts before the
+  first step, and the two- and three-body terms never build them (for them,
+  `None` means a molecule, and a cell without shifts raises). Only the
+  coordination number, given `None` for a cell, defers to tad-mctc's
+  `CNModel`, which builds them (as `test/utils.c6_of` relies on).
 - A new feature needs a test under each transform where it applies (see
   `test/test_disp/test_compile.py`, `test/test_grad/`,
   `test/test_periodic/test_compile.py`).
@@ -143,17 +150,26 @@ modules) over building a parallel benchmark or demo script.
 
 Public API is re-exported from `src/tad_dftd3/__init__.py`:
 `dftd3` (the top-level entry point), `Cutoff`, and the submodules `cutoff`,
-`damping`, `data`, `defaults`, `disp`, `model`, `ncoord`, `reference`.
+`damping`, `data`, `defaults`, `disp`, `model`, `ncoord`, `pairs`,
+`pairvalues`, `reference`, `threebody`, `twobody`.
 
 The `tad_dftd3` command line (`cli/`) reuses tad-mctc's private
 `tad_mctc.cli` timer and sections, so it depends on the exact tad-mctc pin.
-To time each stage it runs the pipeline below step by step through the same
-calls as `D3Model` (`coordination_number`, `weight_references`,
-`factored_c6`, `dispersion2`/`dispersion3`); a change to `D3Model.__call__`
-needs the same change there. `test/test_cli/` checks its printed numbers
-against `dftd3`.
+It calls the steps of `D3Model` itself, in the order of `D3Model.__call__`,
+each in its own timed stage (and with `--compile` compiled once), over pairs
+built by the same `DensePairs.build`/`SparsePairs.build` (with their `stage`
+hook). So the order of the steps is written out twice, in `__call__` and in
+the CLI; `test/test_cli/` checks the CLI's printed numbers against `dftd3`,
+which catches the two drifting apart. The library has no timing hook.
 
-The dispersion energy is assembled as a pipeline, each stage its own module:
+The dispersion energy is assembled as a pipeline, each stage its own module.
+`D3Model.__call__` runs it step by step in s-dftd3's order (`environment`,
+`weights`, `coefficients`, the C6 matrix for dense pairs, `dispersion2`,
+`dispersion3`), each step a plain public method that can be called on its
+own, and adds the two terms. Evaluation settings (`cutoff`, `max_triples`,
+`checkpoint`) are fields of the model, so the step calls read like the
+Fortran ones. `environment` returns an `Environment`, for D3 the
+coordination number, so that D4 can add its charges there.
 
 1. **Coordination number** — `ncoord` re-exports `tad_mctc.ncoord`'s
    `coordination_number`/`cn_d3`/`exp_count`, but with the D3-specific cutoff
@@ -174,25 +190,35 @@ The dispersion energy is assembled as a pipeline, each stage its own module:
    supplies the variant's defaults and raises for a missing parameter. Both
    are called by the kernels, per pair with a `PairData` and per triple with
    a `TripleData` (like dftd's `get_3b_damp`, `s9` included); the kernels
-   own only geometry, masks and cutoffs. `ZeroThreeBodyD3` is the only
+   own only geometry, masks and cutoffs. Every enumeration calls the
+   damping through one shared kernel, `twobody.pair_term` per pair and
+   `threebody.atm_term` per triple (damping, switch, mask; the dense
+   molecular ATM term too, its oracle is s-dftd3), so a change to how a
+   pair or triple is damped is made once. `ZeroThreeBodyD3` is the only
    three-body damping of s-dftd3 (dftd's `zero_avg` on D3's `rvdw` radii).
    The data tuples carry two radii per pair, and each damping reads the one
    it is defined with: `rvdw` (s-dftd3's zero, mzero, `ZeroThreeBodyD3`) or the
    model radius `rdamp = sqrt(3 r4r2_i r4r2_j)`, as in D4 (the dampings
    ported from the Fortran `dftd` project, which scale it to
    `a1 * rdamp + a2` with dftd's defaults 1 and 0). This prepares a general
-   tad-dftd where each model supplies `rdamp`. dftd is work in progress: its
+   tad-dftd where each model supplies `rdamp`. The C6 and radii of the pairs
+   are formed in one module, `pairvalues`, for both terms and every
+   enumeration: `pair_radii` for all pairs (dense), `slot_values` for the
+   slots of a list (sparse, with its conventions: flat batch, phantom atom).
+   The radii stay a named `PairRadii` up to `TripleData`/`PairData`; never
+   stack them into an unnamed axis. dftd is work in progress: its
    ports have no reference values and Koide is untested, on purpose; tests
    must not depend on dftd output yet.
-5. **Assembly** — `disp.dispersion` adds `dispersion2` and, if the damping
-   has a three-body part, `dispersion3`; `disp.dftd3` (= `D3Model()(...)`)
-   also computes the coordination number and C6 coefficients. Each term has
+5. **Assembly** — `disp.dispersion` (from given C6) runs the term steps of
+   `D3Model`: `dispersion2` and, if the damping has a three-body part,
+   `dispersion3`; `disp.dftd3` (= `D3Model()(...)`) runs all steps. Each term has
    one function per way of enumerating its pairs, with no dispatch inside
-   them: the dense two-body term in `disp`, the dense ATM term in
-   `damping.atm` (`dispersion_atm` for a molecule, kept as the reference
-   implementation, and `dispersion_atm_periodic`), and both neighbour-list
-   paths in `sparse`. `dispersion2`/`dispersion3` choose among them by the
-   type of `pairs` only.
+   them, in one module per term next to its shared kernel: `twobody` (the
+   dense sum and `dispersion2_sparse`) and `threebody` (`dispersion_atm`
+   for a molecule, `dispersion_atm_periodic` and `dispersion_atm_sparse`).
+   `disp` is the flow only: `dispersion2`/`dispersion3` there choose among them by the
+   type of `pairs` only. `damping/` holds only the dampings
+   (`damping.dispersion_atm` is a re-export of the name released in 0.7.0).
 
 `cutoff.Cutoff` holds one real-space cutoff per term (`cn`, `disp2`, `disp3`)
 since they decay at different rates (exponential, R⁻⁶, R⁻⁹ respectively) —

@@ -27,9 +27,11 @@ from tad_mctc.typing import DD
 
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import DensePairs, SparsePairs
 
 from ..cells import TRICLINIC, cells, param_on, random_cell
 from ..conftest import DEVICE
+from ..utils import pairs_for
 
 cutoff = Cutoff(cn=15.0, disp2=20.0)
 
@@ -43,8 +45,9 @@ def test_matches_dense(name: str) -> None:
     structure = cells[name]
     p = param_on(DD64)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -58,8 +61,9 @@ def test_tiny_cell_self_images() -> None:
     structure = random_cell(lattice, 2, DD64)
     p = param_on(DD64)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -69,8 +73,9 @@ def test_batch_matches_dense() -> None:
     )
     p = param_on(DD64)
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(structure, p, cutoff=cutoff, sparse=True)
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    pairs = SparsePairs.build(structure, cutoff, three_body=False)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
 
 
@@ -83,21 +88,10 @@ def test_wide_list_matches_dense(skin: float) -> None:
         structure, (cutoff.cn + 5.0, cutoff.disp2 + 5.0), skin=skin
     )
 
-    dense = dftd3(structure, p, cutoff=cutoff)
-    sparse = dftd3(
-        structure, p, cutoff=cutoff, nbl_cn=nbl_cn, nbl_disp2=nbl_disp2
-    )
+    dense = dftd3(structure, p, cutoff=cutoff, pairs=DensePairs())
+    pairs = SparsePairs(cn=nbl_cn, disp2=nbl_disp2)
+    sparse = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
     assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
-
-
-def test_mixed_dense_and_sparse() -> None:
-    structure = cells["urea"]
-    p = param_on(DD64)
-    (nbl_cn,) = build_neighborlists(structure, (cutoff.cn,))
-
-    dense = dftd3(structure, p, cutoff=cutoff)
-    mixed = dftd3(structure, p, cutoff=cutoff, nbl_cn=nbl_cn)
-    assert pytest.approx(dense.cpu(), abs=tol) == mixed.cpu()
 
 
 def test_gradient_matches_dense() -> None:
@@ -111,7 +105,8 @@ def test_gradient_matches_dense() -> None:
         assert structure.lattice is not None
         lattice = structure.lattice.clone().requires_grad_(True)
         s = structure.replace(positions=pos, lattice=lattice)
-        energy = dftd3(s, p, cutoff=cutoff, sparse=sparse).sum()
+        pairs = pairs_for(s, cutoff, sparse)
+        energy = dftd3(s, p, cutoff=cutoff, pairs=pairs).sum()
         return torch.autograd.grad(energy, (pos, lattice))
 
     for d, s in zip(grads(False), grads(True)):

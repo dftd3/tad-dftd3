@@ -111,7 +111,12 @@ def _reference(
     structure = structure.replace(positions=positions)
     param = d3.DampingParam.from_functional("pbe0", atm=atm, dtype=torch.double)
 
-    energy = d3.dftd3(structure, param, sparse=sparse, cutoff=cutoff).sum(-1)
+    pairs = (
+        d3.pairs.SparsePairs.build(structure, cutoff, three_body=atm)
+        if sparse
+        else d3.pairs.DensePairs()
+    )
+    energy = d3.dftd3(structure, param, pairs=pairs, cutoff=cutoff).sum(-1)
     (gradient,) = torch.autograd.grad(energy.sum(), positions)
     return torch.atleast_1d(energy.detach()), gradient
 
@@ -215,7 +220,8 @@ def test_cutoffs_and_widths_are_passed_on(
     cutoff = d3.Cutoff(cn=20.0, disp2=30.0, disp3=15.0, width2=4.0, width3=2.0)
     structure = read_structure(path, dtype=torch.double)
     param = d3.DampingParam.from_functional("pbe0", dtype=torch.double)
-    energy = d3.dftd3(structure, param, cutoff=cutoff, sparse=True).sum()
+    pairs = d3.pairs.SparsePairs.build(structure, cutoff)
+    energy = d3.dftd3(structure, param, cutoff=cutoff, pairs=pairs).sum()
 
     assert _values(out, "total") == pytest.approx([float(energy)], abs=1e-11)
     lists = out.split("Neighbour lists")[-1]
@@ -289,6 +295,7 @@ def test_nlist_only_builds_one_list_per_term(
 ) -> None:
     """Without the three-body term, there is no list for it."""
     argv = ["--func", "pbe0", "--nlist-only", str(_cell(tmp_path))]
+    argv += ["--cutoff-disp3", str(_CELL_DISP3)]
     if not atm:
         argv.insert(0, "--no-atm")
 
@@ -392,6 +399,17 @@ def test_bad_arguments_are_usage_errors(
 
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_compile_dense_periodic_three_body_is_an_error(
+    tmp_path: Path,
+) -> None:
+    """The dense periodic ATM term does not trace, so it is rejected up
+    front rather than crashing inside `torch.compile`."""
+    path = _cell(tmp_path)
+
+    with pytest.raises(SystemExit, match="cannot trace the three-body"):
+        main(["--func", "pbe0", "--compile", "--neighbor", "dense", str(path)])
 
 
 def test_cuda_without_a_cuda_device_is_an_error(
