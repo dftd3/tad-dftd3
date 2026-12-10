@@ -36,14 +36,12 @@ from tad_mctc.io.checks.structure import _coldfusion_uses_neighborlist
 from tad_mctc.io.read import read_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.neighbor import _native
-from tad_mctc.neighbor.list import NeighborList
 from tad_mctc.typing import Tensor
 
 from ..cutoff import Cutoff
 from ..damping import Damping, DampingParam
 from ..disp import D3Model, default_damping
-from ..model import AtomicC6
-from ..pairs import DensePairs, Pairs, SparsePairs
+from ..pairs import Pairs
 from ..reference import _default_reference
 from ._args import DTYPES, build_parser
 from ._output import (
@@ -66,28 +64,6 @@ def _cutoff(args: argparse.Namespace) -> Cutoff:
         disp3=args.cutoff_disp3,
         width2=args.width2,
         width3=args.width3,
-    )
-
-
-def _build_pairs(
-    args: argparse.Namespace,
-    structure: Structure,
-    cutoff: Cutoff,
-    three_body: bool,
-    timings: Timings,
-) -> Pairs:
-    """How the pairs of every term are enumerated, built as ``dftd3`` builds
-    them, with each step of the build timed."""
-    if args.neighbor == "sparse":
-        return SparsePairs.build(
-            structure,
-            cutoff,
-            three_body=three_body,
-            chunk_size=args.max_triples,
-            stage=timings.stage,
-        )
-    return DensePairs.build(
-        structure, cutoff, three_body=three_body, stage=timings.stage
     )
 
 
@@ -131,25 +107,21 @@ def _evaluate(
         positions = positions.detach().requires_grad_(True)
         structure = structure.replace(positions=positions)
 
-    path = "sparse" if isinstance(pairs, SparsePairs) else "dense"
-
-    with timings.stage(f"coordination number ({path})"):
+    with timings.stage("coordination number"):
         env = compiled(d3.environment)(structure, pairs.cn)
     with timings.stage("reference weights"):
         weights = compiled(d3.weights)(structure, env)
     with timings.stage("atomic C6"):
-        c6: Tensor | AtomicC6 = compiled(d3.coefficients)(structure, weights)
-    if isinstance(c6, AtomicC6) and isinstance(pairs, DensePairs):
-        with timings.stage("C6 matrix"):
-            c6 = compiled(AtomicC6.dense)(c6)
+        c6 = compiled(d3.coefficients)(structure, weights, pairs.elements)
 
-    with timings.stage(f"two-body ({path})"):
+    with timings.stage("two-body"):
         energy2 = compiled(d3.dispersion2)(
             structure, param, c6, pairs.disp2, damping.two
         )
     energy3 = None
     if damping.three is not None:
-        with timings.stage(f"three-body ({path})"):
+        assert pairs.disp3 is not None, "built with the three-body term"
+        with timings.stage("three-body"):
             energy3 = compiled(d3.dispersion3)(
                 structure, param, c6, pairs.disp3, damping.three
             )
@@ -187,11 +159,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.nlist_only and args.neighbor == "dense":
-        parser.error(
-            "--nlist-only builds neighbour lists, so it cannot be "
-            "combined with '--neighbor dense'."
-        )
     if args.nlist_only and args.grad:
         parser.error("--nlist-only computes no energy to differentiate.")
     if args.compile and args.mode == "recompute":
@@ -224,31 +191,17 @@ def _run(args: argparse.Namespace, param: DampingParam) -> None:
     with timings.stage("read structure"):
         structure = read_structure(args.structure, dtype=DTYPES[args.dtype])
 
-    if (
-        args.compile
-        and args.neighbor == "dense"
-        and structure.lattice is not None
-        and damping.three is not None
-    ):
-        # The dense periodic ATM term picks its legs data dependently and
-        # loops over atoms, which `fullgraph` cannot trace.
-        raise SystemExit(
-            "--compile with '--neighbor dense' cannot trace the "
-            "three-body term of a periodic cell; use '--neighbor sparse' "
-            "or drop --compile."
-        )
-
     # A neighbour search on the CPU runs through tad-mctc's native
-    # extension, and so does the optional check on the structure just read,
-    # unless it is a small molecule compared densely. Loading the extension
+    # extension, as does the three-body term (its sum with the default
+    # damping) and the optional
+    # check on the structure just read, unless it is a small molecule
+    # compared directly. Loading the extension
     # can mean compiling it, so it is its own step rather than part of
     # whichever search happens to come first.
     checks_with_native = args.coldfusion_check and (
         _coldfusion_uses_neighborlist(structure)
     )
-    uses_native = checks_with_native or (
-        not args.cuda and args.neighbor == "sparse"
-    )
+    uses_native = checks_with_native or not args.cuda
     if uses_native:
         with timings.stage("native extension"):
             _native.is_available()
@@ -261,11 +214,8 @@ def _run(args: argparse.Namespace, param: DampingParam) -> None:
             structure = structure.to(torch.device("cuda"))
 
     if args.nlist_only:
-        # The search alone: the triangles of the three-body list are not
-        # built, they would dominate (and outgrow) a large search.
-        lists = SparsePairs.search(
-            structure, d3.cutoff, three_body=three_body, stage=timings.stage
-        )
+        # the search alone, without the tiles of the three-body term
+        lists = Pairs.search(structure, d3.cutoff, stage=timings.stage)
         print_system_info(args.structure, structure)
         if uses_native:
             print_native_build(_native.build_info())
@@ -273,7 +223,13 @@ def _run(args: argparse.Namespace, param: DampingParam) -> None:
         timings.report()
         return
 
-    pairs = _build_pairs(args, structure, d3.cutoff, three_body, timings)
+    # as `dftd3` builds them, with each step of the build timed
+    pairs = Pairs.build(
+        structure,
+        d3.cutoff,
+        three_body=three_body,
+        stage=timings.stage,
+    )
     with timings.stage("load reference"):
         d3 = d3.replace(ref=_default_reference(structure.positions))
 
@@ -301,8 +257,7 @@ def _run(args: argparse.Namespace, param: DampingParam) -> None:
     if uses_native:
         print_native_build(_native.build_info())
     print_parameters(args.func, param, damping)
-    if isinstance(pairs, SparsePairs):
-        print_neighborlists(pairs.lists())
+    print_neighborlists(pairs.lists())
     print_energy(
         energy2.detach(), None if energy3 is None else energy3.detach()
     )

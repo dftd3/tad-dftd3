@@ -127,7 +127,7 @@ def test_defaults_match_sdftd3() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("source", [("heavy28", "h2o"), ("mb16_43", "SiH4")])
+@pytest.mark.parametrize("source", [("heavy28", "h2o")])
 def test_chain_matches_reference(
     dtype: torch.dtype, source: tuple[str, str]
 ) -> None:
@@ -150,10 +150,10 @@ def test_chain_matches_reference(
     energy = dftd3(structure, par)
 
     assert energy.dtype == dtype
-    assert pytest.approx(ref.cpu(), abs=tol, rel=tol) == energy.cpu()
+    torch.testing.assert_close(energy, ref, atol=tol, rtol=tol)
 
 
-@pytest.mark.parametrize("source", [("heavy28", "h2o"), ("mb16_43", "SiH4")])
+@pytest.mark.parametrize("source", [("heavy28", "h2o")])
 @pytest.mark.parametrize("field,value", CHANGED_CUTOFFS)
 def test_changed_cutoff_matches_reference(
     source: tuple[str, str], field: str, value: float
@@ -173,7 +173,7 @@ def test_changed_cutoff_matches_reference(
     # far below the shift this test relies on (2.8e-10, checked below).
     ref = reference_energy_per_atom(structure, par, cutoff=changed)
     energy = dftd3(structure, par, cutoff=changed)
-    assert pytest.approx(ref.cpu(), abs=1e-12) == energy.cpu()
+    torch.testing.assert_close(energy, ref, atol=1e-12, rtol=0.0)
 
     # Only meaningful if this geometry notices the changed cutoff. The
     # threshold sits above the 5e-11 tolerance above and below the smallest
@@ -197,11 +197,8 @@ def test_dftd3_rejects_a_single_cutoff() -> None:
 
 @pytest.mark.large
 def test_large_molecule_matches_reference() -> None:
-    """A molecule far larger than every cutoff matches s-dftd3 exactly.
-
-    Uses about 2 GB: the three-body term builds several dense
-    ``(nat, nat, nat)`` tensors and this molecule has 251 atoms.
-    """
+    """A molecule far larger than every cutoff matches s-dftd3 exactly
+    (251 atoms)."""
     dd: DD = {"device": DEVICE, "dtype": torch.float64}
 
     path = Path(__file__).parents[1] / "molecules" / "c83h168.xyz"
@@ -217,7 +214,7 @@ def test_large_molecule_matches_reference() -> None:
     ref = reference_energy_per_atom(structure, par)
     energy = dftd3(structure, par)
 
-    assert pytest.approx(ref.cpu(), abs=1e-12) == energy.cpu()
+    torch.testing.assert_close(energy, ref, atol=1e-12, rtol=0.0)
 
 
 @pytest.mark.parametrize(

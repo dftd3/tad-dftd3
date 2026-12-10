@@ -21,4 +21,4 @@ dependencies:
   - numpy
   - python>=3.10
   - pytorch>=2.6.0,<3
-  - tad-mctc==0.9.0
+  - tad-mctc>=0.12.0,<0.13.0

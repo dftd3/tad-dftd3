@@ -24,14 +24,14 @@ energy, since which pairs lie within a cutoff depends on the values of the
 positions and the lattice; the energy is then tensor algebra over it, which
 survives ``torch.compile(fullgraph=True)`` and ``vmap``.
 
-The pairs are either dense or sparse, for all terms alike:
-
-- :class:`DensePairs`: all pairs of atoms. For a molecule there is nothing
-  to build; for a periodic cell, every periodic image within the cutoff of
-  each term, from one shift table per term.
-- :class:`SparsePairs`: a neighbour list per term, from one shared search,
-  and for the three-body term the triangles of its list. Built with a skin,
-  they are reused until :meth:`SparsePairs.stale` says otherwise.
+:class:`Pairs` holds a neighbour list for each of the two pair terms, from
+one shared search, and for the three-body term its tiles (see
+:class:`~tad_dftd3.tiles.Tiles`), clusters of atoms and the pairs of
+clusters within its cutoff, for a molecule, a batch or a periodic cell
+alike. Built with a skin, they are reused until :meth:`Pairs.stale` says
+otherwise. For ``vmap`` over the systems of a batch,
+:meth:`Pairs.build_stacked` builds the pairs of each system on its own,
+stacked.
 
 Nothing here is specific to D3: the terms and their cutoffs are those of
 every dispersion model of the D3 and D4 families.
@@ -49,42 +49,31 @@ Example
 ... ], dtype=torch.double)
 >>> structure = mctc.Structure(numbers=numbers, positions=positions)
 >>> param = {"a1": 0.4289, "s8": 0.7875, "a2": 4.4407, "s9": 1.0}
->>> pairs = d3.pairs.SparsePairs.build(structure, d3.Cutoff())
->>> sparse = d3.dftd3(structure, param, pairs=pairs)
->>> dense = d3.dftd3(structure, param, pairs=d3.pairs.DensePairs())
->>> print(torch.allclose(sparse, dense, atol=1e-14))
+>>> pairs = d3.pairs.Pairs.build(structure, d3.Cutoff())
+>>> energy = d3.dftd3(structure, param, pairs=pairs)
+>>> print(torch.allclose(energy, d3.dftd3(structure, param), atol=1e-14))
 True
 """
 
 from __future__ import annotations
 
 import contextlib
-from typing import TypeAlias
 
 import torch
 from tad_mctc.io.structure import Structure
-from tad_mctc.neighbor.images import PeriodicShifts, build_periodic_shifts
-from tad_mctc.neighbor.list import NeighborList, StageHook, build_neighborlists
-from tad_mctc.neighbor.triples import TripleList
-from tad_mctc.tree import Node, child
+from tad_mctc.neighbor.list import (
+    NeighborList,
+    StageHook,
+    build_neighborlists,
+    split_by_system,
+)
+from tad_mctc.tree import Node, child, context
 from tad_mctc.typing import Tensor
 
 from .cutoff import Cutoff
+from .tiles import Tiles
 
-__all__ = [
-    "DensePairs",
-    "Pairs",
-    "SparsePairs",
-    "TermPairs",
-    "TripleList",
-]
-
-
-TermPairs: TypeAlias = PeriodicShifts | NeighborList | TripleList | None
-"""The pairs of one term: all pairs of a molecule (``None``), the shift table
-of a cell, a neighbour list or, for the three-body term, the triangles of a
-list. The two- and three-body terms never build the shifts of a cell; the
-coordination number defers ``None`` to tad-mctc, which does."""
+__all__ = ["Pairs", "Tiles"]
 
 
 def _no_stage(label: str) -> contextlib.AbstractContextManager[object]:
@@ -95,133 +84,28 @@ def _no_stage(label: str) -> contextlib.AbstractContextManager[object]:
     return contextlib.nullcontext()
 
 
-class DensePairs(Node):
+def _elements(structure: Structure) -> tuple[int, ...]:
+    """The elements of `structure`, sorted, as :attr:`Pairs.elements`. Read
+    on the CPU: under ``jacrev``, a CUDA tensor cannot be read directly."""
+    return tuple(torch.unique(structure.numbers).cpu().tolist())
+
+
+def _tiles(pairs: Pairs | None) -> Tiles | None:
+    """The tiles of `pairs`, if any."""
+    return None if pairs is None else pairs.disp3
+
+
+def _capacity(pairs: Pairs | None, term: str) -> int:
+    """The capacity of the list of `term` of `pairs`, zero without."""
+    return 0 if pairs is None else pairs.lists()[term].idx_i.shape[-1]
+
+
+class Pairs(Node):
     """
-    All pairs of atoms of each term: for a periodic cell, every periodic
-    image within the term's cutoff, from its shift table; for a molecule,
-    nothing (all fields ``None``).
-
-    A field left at ``None`` for a cell has its shifts built by the model
-    on each call, eagerly (see :meth:`fill`); the two- and three-body terms
-    never build them. Built with :meth:`build`, the shifts are passed in, as
-    needed under ``torch.compile(fullgraph=True)``, ``vmap`` over cells, or
-    ``jacrev``/``jacfwd`` with respect to the lattice.
-
-    Parameters
-    ----------
-    cn, disp2, disp3 : PeriodicShifts | None, optional
-        Shift table of the coordination number, the two-body and the
-        three-body term, each covering (at least) its cutoff.
-    """
-
-    cn: PeriodicShifts | None = child(default=None)
-    disp2: PeriodicShifts | None = child(default=None)
-    disp3: PeriodicShifts | None = child(default=None)
-
-    @classmethod
-    def build(
-        cls,
-        structure: Structure,
-        cutoff: Cutoff,
-        *,
-        three_body: bool = True,
-        stage: StageHook = _no_stage,
-    ) -> DensePairs:
-        """
-        The shift table of each term of `structure`, at its own cutoff: one
-        per term, as s-dftd3 builds its lattice points, since the dense
-        two-body term takes memory linear in the number of shifts.
-
-        Parameters
-        ----------
-        structure : Structure
-            A molecule (nothing is built) or a periodic cell.
-        cutoff : Cutoff
-            Real-space cutoffs of the terms.
-        three_body : bool, optional
-            Whether to build the table of the three-body term. Defaults to
-            ``True``.
-        stage : StageHook, optional
-            Entered around the build of each table, labelled
-            ``"periodic shifts (<term>)"``.
-
-        Returns
-        -------
-        DensePairs
-            The tables, or none for a molecule.
-        """
-        return cls().fill(structure, cutoff, three_body=three_body, stage=stage)
-
-    def fill(
-        self,
-        structure: Structure,
-        cutoff: Cutoff,
-        *,
-        three_body: bool = True,
-        stage: StageHook = _no_stage,
-    ) -> DensePairs:
-        """
-        These pairs, with the shift table of every term of a cell that has
-        none built at its cutoff, see :meth:`build`. For a molecule, or with
-        every table there, they are returned as they are, so that a call on
-        pairs built beforehand builds nothing.
-
-        Parameters
-        ----------
-        structure, cutoff, three_body, stage
-            See :meth:`build`.
-
-        Returns
-        -------
-        DensePairs
-            The pairs, with a table for every term of a cell.
-        """
-        if structure.lattice is None:
-            return self
-
-        # `Structure` fills in a mask whenever it has a lattice.
-        assert structure.periodic is not None
-
-        def shifts(term: str, reach: float) -> PeriodicShifts:
-            assert structure.lattice is not None
-            assert structure.periodic is not None
-            with stage(f"periodic shifts ({term})"):
-                return build_periodic_shifts(
-                    structure.lattice, structure.periodic, reach
-                )
-
-        missing: dict[str, PeriodicShifts] = {}
-        if self.cn is None:
-            missing["cn"] = shifts("cn", cutoff.cn)
-        if self.disp2 is None:
-            missing["disp2"] = shifts("disp2", cutoff.disp2)
-        if three_body and self.disp3 is None:
-            missing["disp3"] = shifts("disp3", cutoff.disp3)
-        return self.replace(**missing) if missing else self
-
-    def stale(self, structure: Structure) -> Tensor:
-        """
-        Never: whether the shifts still cover a cutoff is checked by each
-        term, which raises if not.
-
-        Parameters
-        ----------
-        structure : Structure
-            The current state of the system.
-
-        Returns
-        -------
-        Tensor
-            ``False``, as a boolean scalar.
-        """
-        return structure.positions.new_zeros((), dtype=torch.bool)
-
-
-class SparsePairs(Node):
-    """
-    A neighbour list per term, and for the three-body term the triangles of
-    its list (see :class:`~tad_mctc.neighbor.triples.TripleList`), which
-    take memory linear in the number of atoms.
+    A neighbour list for each of the two pair terms, and the tiles of the
+    three-body term (see :class:`~tad_dftd3.tiles.Tiles`), all linear in the
+    number of atoms: the triangles are enumerated while the term is
+    evaluated, not stored.
 
     Built with :meth:`build`, at (at least) each term's cutoff and with a
     skin, they are valid until :meth:`stale` says so, e.g. over the steps of
@@ -232,13 +116,20 @@ class SparsePairs(Node):
     ----------
     cn, disp2 : NeighborList
         Neighbour lists of the coordination number and the two-body term.
-    disp3 : TripleList | None, optional
-        Triangles of the list of the three-body term, ``None`` without one.
+    disp3 : Tiles | None, optional
+        The tiles of the three-body term, ``None`` without one.
+    elements : tuple[int, ...] | None, optional
+        The elements of the structure the pairs were built for, sorted (with
+        zero for the padding of a batch), static: for the steps that group
+        the atoms by element, which cannot find them under ``vmap`` and
+        ``torch.compile`` (see :func:`tad_dftd3.model.factored_c6`).
+        ``None`` to find them in each call.
     """
 
     cn: NeighborList = child()
     disp2: NeighborList = child()
-    disp3: TripleList | None = child(default=None)
+    disp3: Tiles | None = child(default=None)
+    elements: tuple[int, ...] | None = context(default=None)
 
     @classmethod
     def build(
@@ -248,17 +139,17 @@ class SparsePairs(Node):
         *,
         three_body: bool = True,
         skin: float = 0.0,
-        chunk_size: int = 2_000_000,
+        like: Pairs | None = None,
         stage: StageHook = _no_stage,
-    ) -> SparsePairs:
+    ) -> Pairs:
         """
-        The lists of the terms of `structure`, each at its own cutoff, from
-        one search at the largest of them, and the triangles of the list of
-        the three-body term.
+        The lists of the pair terms of `structure`, each at its own cutoff,
+        from one search at the larger of them, and the tiles of the
+        three-body term.
 
-        The triangles grow as the sixth power of ``cutoff.disp3 + skin`` per
-        atom, so for a large system a ``cutoff.disp3`` below the default may
-        be needed.
+        The triangles, which the three-body term enumerates, grow as the
+        sixth power of ``cutoff.disp3 + skin`` per atom, so for a large
+        system a ``cutoff.disp3`` below the default may be needed.
 
         Parameters
         ----------
@@ -267,56 +158,112 @@ class SparsePairs(Node):
         cutoff : Cutoff
             Real-space cutoffs of the terms.
         three_body : bool, optional
-            Whether to build the list and triangles of the three-body term.
-            Defaults to ``True``.
+            Whether to build the tiles of the three-body term. Defaults to
+            ``True``.
         skin : float, optional
-            Added to every cutoff, in Bohr, so that the lists stay valid
+            Added to every cutoff, in Bohr, so that the pairs stay valid
             while no atom has moved by more than half of it. Defaults to
-            zero, which makes the lists stale at once.
-        chunk_size : int, optional
-            Upper bound on the candidate triples tested at once while
-            building the triangles. Defaults to ``2_000_000``.
+            zero, which makes them stale at once.
+        like : Pairs | None, optional
+            Pairs whose sizes to keep where the new ones fit them, e.g.
+            those of the step before in a molecular dynamics, so that a
+            compiled step is not traced again: the capacities of the lists
+            as the least ones (``min_capacity`` of
+            :func:`~tad_mctc.neighbor.list.build_neighborlists`) and the
+            sizes of the tiles (see :meth:`~tad_dftd3.tiles.Tiles.build`).
         stage : StageHook, optional
             Entered around each step of the build, labelled
-            ``"nlist: <step>"`` for the search and ``"triples"``.
+            ``"nlist: <step>"`` for the search and ``"tiles"``.
 
         Returns
         -------
-        SparsePairs
-            The lists of the terms.
+        Pairs
+            The pairs of the terms.
         """
-
-        lists = cls.search(
-            structure, cutoff, three_body=three_body, skin=skin, stage=stage
-        )
+        lists = cls.search(structure, cutoff, skin=skin, like=like, stage=stage)
 
         disp3 = None
         if three_body:
-            with stage("triples"):
-                disp3 = TripleList.from_neighborlist(
-                    lists["disp3"], chunk_size=chunk_size
+            with stage("tiles"):
+                disp3 = Tiles.build(
+                    structure, cutoff.disp3, skin=skin, like=_tiles(like)
                 )
 
-        return cls(cn=lists["cn"], disp2=lists["disp2"], disp3=disp3)
+        return cls(
+            cn=lists["cn"],
+            disp2=lists["disp2"],
+            disp3=disp3,
+            elements=_elements(structure),
+        )
+
+    @classmethod
+    def build_stacked(
+        cls,
+        structure: Structure,
+        cutoff: Cutoff,
+        *,
+        three_body: bool = True,
+        skin: float = 0.0,
+        like: Pairs | None = None,
+    ) -> Pairs:
+        """
+        The pairs of each system of a batch on its own, padded to common
+        sizes and stacked along a leading dimension, for ``vmap`` over the
+        systems (with the pairs as one of the batched arguments).
+        :meth:`build` instead builds one set of pairs for the whole batch,
+        for a call on the batch as it is.
+
+        The lists come from the one search of :meth:`build`, split by
+        system (:func:`~tad_mctc.neighbor.list.split_by_system`), and the
+        tiles of each system are built at once
+        (:meth:`~tad_dftd3.tiles.Tiles.build_stacked`).
+
+        Parameters
+        ----------
+        structure : Structure
+            A batch: ``numbers`` of shape ``(nbatch, nat)``.
+        cutoff, three_body, skin, like
+            See :meth:`build`.
+
+        Returns
+        -------
+        Pairs
+            The pairs of the systems, every tensor with a leading dimension
+            of ``nbatch``.
+        """
+        lists = {
+            term: split_by_system(nbl, min_capacity=_capacity(like, term))
+            for term, nbl in cls.search(structure, cutoff, skin=skin).items()
+        }
+
+        disp3 = None
+        if three_body:
+            disp3 = Tiles.build_stacked(
+                structure, cutoff.disp3, skin=skin, like=_tiles(like)
+            )
+        return cls(
+            cn=lists["cn"],
+            disp2=lists["disp2"],
+            disp3=disp3,
+            elements=_elements(structure),
+        )
 
     @staticmethod
     def search(
         structure: Structure,
         cutoff: Cutoff,
         *,
-        three_body: bool = True,
         skin: float = 0.0,
+        like: Pairs | None = None,
         stage: StageHook = _no_stage,
     ) -> dict[str, NeighborList]:
         """
-        The neighbour lists of :meth:`build`, without the triangles of the
-        three-body term: of the coordination number, the two-body term and,
-        with `three_body`, the three-body term, in this order, from one
-        search at the largest of their cutoffs.
+        The neighbour lists of :meth:`build`, of the coordination number and
+        the two-body term, from one search at the larger of their cutoffs.
 
         Parameters
         ----------
-        structure, cutoff, three_body, skin
+        structure, cutoff, skin, like
             See :meth:`build`.
         stage : StageHook, optional
             Entered around each step of the search, labelled
@@ -325,8 +272,8 @@ class SparsePairs(Node):
         Returns
         -------
         dict[str, NeighborList]
-            The list of each term, keyed ``"cn"``, ``"disp2"`` and, with
-            `three_body`, ``"disp3"``, as :meth:`lists`.
+            The list of each term, keyed ``"cn"`` and ``"disp2"``, as
+            :meth:`lists`.
         """
 
         def search_stage(
@@ -334,39 +281,37 @@ class SparsePairs(Node):
         ) -> contextlib.AbstractContextManager[object]:
             return stage(f"nlist: {label}")
 
-        cutoffs: tuple[float, ...] = (cutoff.cn, cutoff.disp2)
-        if three_body:
-            cutoffs += (cutoff.disp3,)
         lists = build_neighborlists(
-            structure, cutoffs, skin=skin, stage=search_stage
+            structure,
+            (cutoff.cn, cutoff.disp2),
+            skin=skin,
+            min_capacity=(_capacity(like, "cn"), _capacity(like, "disp2")),
+            stage=search_stage,
         )
-        return dict(zip(("cn", "disp2", "disp3"), lists))
+        return dict(zip(("cn", "disp2"), lists))
 
     def lists(self) -> dict[str, NeighborList]:
         """
-        The neighbour list of each term, keyed by its name, as
-        :meth:`search` returns them: for the three-body term the list its
-        triangles were built from.
+        The neighbour list of each pair term, keyed by its name, as
+        :meth:`search` returns them.
 
         Returns
         -------
         dict[str, NeighborList]
-            Keyed ``"cn"``, ``"disp2"`` and, with triangles, ``"disp3"``.
+            Keyed ``"cn"`` and ``"disp2"``.
         """
-        lists = {"cn": self.cn, "disp2": self.disp2}
-        if self.disp3 is not None:
-            lists["disp3"] = self.disp3.pairs
-        return lists
+        return {"cn": self.cn, "disp2": self.disp2}
 
     def stale(self, structure: Structure) -> Tensor:
         """
-        Whether any of the lists should be rebuilt, see
-        :meth:`tad_mctc.neighbor.list.NeighborList.stale`.
+        Whether any of the pairs should be rebuilt, see
+        :meth:`tad_mctc.neighbor.list.NeighborList.stale` and
+        :meth:`tad_dftd3.tiles.Tiles.stale`.
 
         Parameters
         ----------
         structure : Structure
-            The current state of the system the lists were built from.
+            The current state of the system the pairs were built from.
 
         Returns
         -------
@@ -377,7 +322,3 @@ class SparsePairs(Node):
         if self.disp3 is not None:
             stale = stale | self.disp3.stale(structure)
         return stale
-
-
-Pairs: TypeAlias = DensePairs | SparsePairs
-"""How the pairs of every term are enumerated, dense or sparse."""

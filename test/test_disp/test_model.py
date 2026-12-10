@@ -18,7 +18,6 @@ Test the dispersion model as a value.
 
 from __future__ import annotations
 
-import pytest
 import torch
 from tad_mctc import Structure
 from tad_mctc.data.radii import COV_D3
@@ -27,6 +26,7 @@ from tad_mctc.typing import DD as DDict
 from tad_dftd3 import Cutoff, D3Model, DampingParam, dftd3
 from tad_dftd3.data import R4R2
 from tad_dftd3.disp import default_damping
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE
 
@@ -65,8 +65,9 @@ def test_steps_shapes() -> None:
     """Each step of the model, as calling it runs them."""
     structure = _structure()
     model = D3Model()
+    pairs = Pairs.build(structure, model.cutoff, three_body=False)
 
-    environment = model.environment(structure)
+    environment = model.environment(structure, pairs.cn)
     assert environment.cn.shape == (3,)
     weights = model.weights(structure, environment)
     assert weights.shape == (3, 7)
@@ -81,11 +82,16 @@ def test_steps_compose_to_model() -> None:
     damping = default_damping(param)
     assert damping.three is not None
 
-    environment = model.environment(structure)
+    pairs = Pairs.build(structure, model.cutoff)
+    assert pairs.disp3 is not None
+
+    environment = model.environment(structure, pairs.cn)
     weights = model.weights(structure, environment)
-    c6 = model.coefficients(structure, weights).dense()
-    energy2 = model.dispersion2(structure, param, c6, None, damping.two)
-    energy3 = model.dispersion3(structure, param, c6, None, damping.three)
+    c6 = model.coefficients(structure, weights)
+    energy2 = model.dispersion2(structure, param, c6, pairs.disp2, damping.two)
+    energy3 = model.dispersion3(
+        structure, param, c6, pairs.disp3, damping.three
+    )
 
     assert torch.equal(energy2 + energy3, model(structure, param))
 
@@ -106,10 +112,11 @@ def test_vmap_over_table() -> None:
     structure, param = _structure(), _param()
     base = R4R2(**DD)
     tables = torch.stack([base, 1.1 * base])
+    pairs = Pairs.build(structure, Cutoff())
     batched = torch.func.vmap(
-        lambda t: D3Model(r4r2_table=t)(structure, param).sum()
+        lambda t: D3Model(r4r2_table=t)(structure, param, pairs=pairs).sum()
     )(tables)
     looped = torch.stack(
         [D3Model(r4r2_table=t)(structure, param).sum() for t in tables]
     )
-    assert pytest.approx(looped.cpu()) == batched.cpu()
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=1e-6)

@@ -24,19 +24,19 @@ from tad_mctc.data import radii
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.typing import DD
 
-from tad_dftd3 import Cutoff, damping, data, dftd3, model, reference
+from tad_dftd3 import Cutoff, data, dftd3, model, reference
 from tad_dftd3.ncoord import exp_count
 
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom
-from ..utils import approx_ref, load_structure
+from ..utils import load_structure, ref_tol
 
 
-def _approx(expected: torch.Tensor, dtype: torch.dtype) -> object:
-    """Tight in float64; the default of `pytest.approx` in float32."""
+def _tol(dtype: torch.dtype) -> dict[str, float]:
+    """The tolerance against s-dftd3: tight in float64, relative 1e-6 in float32."""
     if dtype == torch.float64:
-        return approx_ref(expected, dtype)
-    return pytest.approx(expected)
+        return ref_tol(dtype)
+    return {"atol": 1e-12, "rtol": 1e-6}
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -80,11 +80,11 @@ def test_single(dtype: torch.dtype, source: tuple[str, str]) -> None:
     )
 
     assert energy.dtype == dtype
-    assert _approx(ref.cpu(), dtype) == energy.cpu()
+    torch.testing.assert_close(energy, ref, **_tol(dtype))
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_batch(dtype: torch.dtype) -> None:
+def test_batch() -> None:
+    dtype = torch.float32
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     sources = [("mb16_43", "LiH"), ("other", "La3N@C80")]
@@ -111,4 +111,4 @@ def test_batch(dtype: torch.dtype) -> None:
 
     energy = dftd3(structure, param)
     assert energy.dtype == dtype
-    assert _approx(ref.cpu(), dtype) == energy.cpu()
+    torch.testing.assert_close(energy, ref, **_tol(dtype))

@@ -19,12 +19,8 @@ Pair values
 What the two- and three-body terms read of a pair of atoms besides its
 distance: its C6 coefficient and its radii (:class:`PairRadii`), as s-dftd3
 passes ``c6``, ``rvdw`` and ``r4r2`` to every term. They are formed here for
-every way of enumerating the pairs:
-
-- :func:`pair_radii`: all pairs of a structure, ``(..., nat, nat)``, for
-  the dense terms;
-- :func:`slot_values`: the slots of a neighbour list, with the squared
-  distance of each, for the sparse terms.
+the slots of a neighbour list, with the squared distance of each
+(:func:`slot_values`), for both terms.
 
 Padding atoms look up the dummy entry 0 of the element tables, which is
 zero, and a damping divides by the radii (and takes the square root of
@@ -59,7 +55,6 @@ __all__ = [
     "PairRadii",
     "SlotValues",
     "nonzero",
-    "pair_radii",
     "pair_radii_of",
     "slot_values",
 ]
@@ -81,10 +76,6 @@ class PairRadii(NamedTuple):
     znum: Tensor
     """Sum of the atomic numbers of the pair."""
 
-    def map(self, fn: Callable[[Tensor], Tensor]) -> PairRadii:
-        """`fn` applied to every value, e.g. to index or broadcast them."""
-        return PairRadii(*(fn(value) for value in self))
-
 
 def nonzero(x: Tensor) -> Tensor:
     """`x`, with ones in place of zeros."""
@@ -100,9 +91,8 @@ def pair_radii_of(
     Parameters
     ----------
     z_i, z_j : Tensor
-        Atomic numbers of the two atoms of each pair, zero for padding. They
-        broadcast against each other, e.g. ``(nat, 1)`` and ``(1, nat)`` for
-        all pairs of a molecule, or one entry per pair of a list.
+        Atomic numbers of the two atoms of each pair, zero for padding,
+        broadcast against each other.
     rvdw : Tensor
         Van-der-Waals radii, ``(nelem, nelem)``.
     r4r2 : Tensor
@@ -122,35 +112,6 @@ def pair_radii_of(
         rdamp=torch.sqrt(qq),
         rvdw=nonzero(rvdw[z_i, z_j]),
         znum=nonzero(z_i + z_j).to(qq.dtype),
-    )
-
-
-def pair_radii(
-    structure: Structure,
-    rvdw_table: Tensor | TableFunction | None,
-    r4r2_table: Tensor | TableFunction | None,
-) -> PairRadii:
-    """
-    The radii of all pairs of atoms of `structure`, ``(..., nat, nat)``.
-
-    Parameters
-    ----------
-    structure : Structure
-        The system, a molecule, a batch or a periodic cell.
-    rvdw_table, r4r2_table : Tensor | TableFunction | None
-        Element tables, see :func:`tad_dftd3.disp.dispersion2`.
-
-    Returns
-    -------
-    PairRadii
-        Entry ``(i, j)`` is the pair of atoms ``i`` and ``j``.
-    """
-    numbers, positions = structure.numbers, structure.positions
-    return pair_radii_of(
-        numbers.unsqueeze(-1),
-        numbers.unsqueeze(-2),
-        element_table(rvdw_table, "rvdw_table", positions),
-        element_table(r4r2_table, "r4r2_table", positions),
     )
 
 

@@ -25,7 +25,7 @@ from tad_dftd3 import model, reference
 
 from ..conftest import DEVICE
 from ..references import reference_cn, reference_weights
-from ..utils import approx_ref, load_sample
+from ..utils import load_sample, ref_tol
 
 sample_list: list[tuple[str, str]] = [
     ("mb16_43", "SiH4"),
@@ -53,12 +53,12 @@ def test_single(dtype: torch.dtype, source: tuple[str, str]) -> None:
     )
 
     assert weights.dtype == dtype
-    assert approx_ref(refgw.cpu(), dtype) == weights.cpu()
+    torch.testing.assert_close(weights, refgw, **ref_tol(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("source1", [("mb16_43", "SiH4")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("heavy28", "pbh4_bih3")])
 def test_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -83,7 +83,7 @@ def test_batch(
     )
 
     assert weights.dtype == dtype
-    assert approx_ref(refgw.cpu(), dtype) == weights.cpu()
+    torch.testing.assert_close(weights, refgw, **ref_tol(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])

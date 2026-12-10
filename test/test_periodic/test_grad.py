@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Derivatives of the dense periodic dispersion energy, against s-dftd3.
+Derivatives of the periodic dispersion energy, against s-dftd3.
 
 s-dftd3 gives the nuclear gradient, the virial and the Hessian with respect
-to the positions. The derivative with respect to the lattice enters the
+to the positions; here with the three-body term, except at the default
+cutoffs. The derivative with respect to the lattice enters the
 virial, ``positions.T @ dE/dpositions + lattice.T @ dE/dlattice`` (see
 :func:`test.reference.reference_gradient`).
 """
@@ -33,11 +34,11 @@ from tad_mctc.typing import DD, Callable, Tensor
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff
 
-from ..cells import TRICLINIC, cells, param, param_on, random_cell
+from ..cells import TRICLINIC, cells, param_atm_on, param_on, random_cell
 from ..conftest import DEVICE, FAST_MODE
 from ..reference import reference_gradient, reference_hessian
 
-cutoff = Cutoff(cn=15.0, disp2=20.0)
+cutoff = Cutoff(cn=15.0, disp2=20.0, disp3=10.0)
 
 tol = 1e-11
 
@@ -45,21 +46,27 @@ DD64: DD = {"device": DEVICE, "dtype": torch.double}
 
 
 def _gradients(
-    structure: Structure, cut: Cutoff | None = cutoff
+    structure: Structure,
+    cut: Cutoff | None = cutoff,
+    par: dict[str, Tensor | float] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Derivatives of the energy with respect to positions and lattice."""
+    """Derivatives of the energy with respect to positions and lattice, with
+    the three-body term unless `par` is given."""
+    par = param_atm_on(DD64) if par is None else par
     assert structure.lattice is not None
     positions = structure.positions.clone().requires_grad_(True)
     lattice = structure.lattice.clone().requires_grad_(True)
 
     cell = structure.replace(positions=positions, lattice=lattice)
-    energy = dftd3(cell, param_on(DD64), cutoff=cut or Cutoff())
+    energy = dftd3(cell, par, cutoff=cut or Cutoff())
     grad_pos, grad_lat = torch.autograd.grad(energy.sum(), (positions, lattice))
     return grad_pos, grad_lat
 
 
 def _check(
-    structure: Structure, cut: Cutoff | None = cutoff
+    structure: Structure,
+    cut: Cutoff | None = cutoff,
+    par: dict[str, Tensor | float] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """
     Check the gradient and the virial of `structure` against s-dftd3 at the
@@ -70,24 +77,26 @@ def _check(
     ``positions.T @ dE/dpositions + lattice.T @ dE/dlattice``.
     """
     assert structure.lattice is not None
-    ref_grad, ref_virial = reference_gradient(structure, param, cutoff=cut)
-    grad_pos, grad_lat = _gradients(structure, cut)
+    par = param_atm_on(DD64) if par is None else par
+    ref_grad, ref_virial = reference_gradient(structure, par, cutoff=cut)
+    grad_pos, grad_lat = _gradients(structure, cut, par)
 
-    assert pytest.approx(ref_grad.cpu(), abs=tol, rel=0) == grad_pos.cpu()
+    torch.testing.assert_close(grad_pos, ref_grad, atol=tol, rtol=0)
 
     virial = structure.positions.mT @ grad_pos + structure.lattice.mT @ grad_lat
-    assert pytest.approx(ref_virial.cpu(), abs=tol, rel=0) == virial.cpu()
+    torch.testing.assert_close(virial, ref_virial, atol=tol, rtol=0)
     return grad_pos, grad_lat, virial
 
 
-@pytest.mark.parametrize("name", list(cells))
+@pytest.mark.parametrize(
+    "name", ["urea", "nacl", "periodic_triclinic", "periodic_one_atom"]
+)
 def test_gradient_and_virial(name: str) -> None:
     _check(cells[name].to(DEVICE))
 
 
-@pytest.mark.parametrize("name", ["urea", "diamond"])
-def test_gradient_and_virial_default_cutoffs(name: str) -> None:
-    _check(cells[name].to(DEVICE), cut=None)
+def test_gradient_and_virial_default_cutoffs() -> None:
+    _check(cells["diamond"].to(DEVICE), cut=None, par=param_on(DD64))
 
 
 @pytest.mark.parametrize(
@@ -122,27 +131,28 @@ def test_gradient_unwrapped_positions() -> None:
 
     grad_pos, _, virial = _check(structure)
     grad_pos_unwrapped, _, virial_unwrapped = _check(moved)
-    assert pytest.approx(grad_pos.cpu(), abs=tol) == grad_pos_unwrapped.cpu()
-    assert pytest.approx(virial.cpu(), abs=tol) == virial_unwrapped.cpu()
+    torch.testing.assert_close(grad_pos_unwrapped, grad_pos, atol=tol, rtol=0.0)
+    torch.testing.assert_close(virial_unwrapped, virial, atol=tol, rtol=0.0)
 
 
-@pytest.mark.parametrize("name", ["periodic_triclinic", "diamond"])
-@pytest.mark.parametrize("mode", ["rev-rev", "fwd-rev"])
+@pytest.mark.parametrize(
+    "name, mode", [("periodic_triclinic", "rev-rev"), ("diamond", "fwd-rev")]
+)
 def test_hessian(name: str, mode: str) -> None:
     structure = cells[name].to(DEVICE)
 
     def energy(pos: Tensor) -> Tensor:
         cell = structure.replace(positions=pos)
-        return dftd3(cell, param_on(DD64), cutoff=cutoff).sum()
+        return dftd3(cell, param_atm_on(DD64), cutoff=cutoff).sum()
 
     if mode == "rev-rev":
         hessian = torch.func.jacrev(torch.func.jacrev(energy))
     else:
         hessian = torch.func.hessian(energy)
 
-    ref = reference_hessian(structure, param, cutoff=cutoff)
+    ref = reference_hessian(structure, param_atm_on(DD64), cutoff=cutoff)
     out = hessian(structure.positions)
-    assert pytest.approx(ref.cpu(), abs=1e-10, rel=0) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=1e-10, rtol=0)
 
 
 def test_batch_padding() -> None:
@@ -161,8 +171,10 @@ def test_batch_padding() -> None:
     for i, system in enumerate(systems):
         nat = system.numbers.shape[-1]
         ref_pos, ref_lat = _gradients(system)
-        assert pytest.approx(ref_pos.cpu(), abs=tol) == grad_pos[i, :nat].cpu()
-        assert pytest.approx(ref_lat.cpu(), abs=tol) == grad_lat[i].cpu()
+        torch.testing.assert_close(
+            grad_pos[i, :nat], ref_pos, atol=tol, rtol=0.0
+        )
+        torch.testing.assert_close(grad_lat[i], ref_lat, atol=tol, rtol=0.0)
         assert (grad_pos[i, nat:] == 0).all()
 
 

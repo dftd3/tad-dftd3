@@ -49,16 +49,33 @@ generating C++ code.
 """
 
 
-def compile_test(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+FORWARD_MODE_BACKEND = "aot_eager"
+"""
+The backend for compiled forward mode (`jacfwd`). Inductor of PyTorch 2.10
+generates wrong code for the forward derivative of a scatter, which every
+sum over a neighbour list is: compiled `jacfwd` of
+``x.new_zeros(3).index_add(0, idx, f(x)).sum()`` raises "ZeroTensors are
+immutable" (with deterministic algorithms, segfaults without), with
+`scatter_add` it segfaults, and with `index_put(..., accumulate=True)` it
+returns a wrong number. Dynamo and AOTAutograd trace it correctly, and that
+the energy traces as one graph is what the tests check; `aot_eager` runs
+that graph without Inductor's code generation.
+"""
+
+
+def compile_test(
+    fn: Callable[..., Any], *, backend: str | None = None, **kwargs: Any
+) -> Callable[..., Any]:
     """
-    `torch.compile` on `COMPILE_BACKEND`, called without a default device.
+    `torch.compile` on `backend` (default `COMPILE_BACKEND`), called without
+    a default device.
 
     Under `--cuda`, the default device is set, a torch-function mode that
     Dynamo cannot trace through `jacfwd` (PyTorch 2.10, `super().unflatten`),
     even for ``(x**3).sum()``. The inputs are on the device already and the
     package passes devices explicitly, so the compiled code needs no default.
     """
-    compiled = torch.compile(fn, backend=COMPILE_BACKEND, **kwargs)
+    compiled = torch.compile(fn, backend=backend or COMPILE_BACKEND, **kwargs)
 
     def call(*args: Any, **kw: Any) -> Any:
         if DEVICE is None:
@@ -164,12 +181,11 @@ def pytest_configure(config: pytest.Config) -> None:
                 "(Issue: https://github.com/pytorch/pytorch/issues/114536)"
             )
 
+        # deterministic algorithms stay on (set above): some tests compare
+        # bitwise or run gradcheck without a tolerance for nondeterminism
         DEVICE = torch.device("cuda:0")
-        torch.use_deterministic_algorithms(False)
-
         torch.set_default_device(DEVICE)
     else:
-        torch.use_deterministic_algorithms(True)
         DEVICE = None
 
     if config.getoption("--tpo-linewidth"):

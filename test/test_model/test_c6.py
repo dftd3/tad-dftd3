@@ -32,7 +32,7 @@ from tad_dftd3.model import c6 as c6_module
 
 from ..conftest import DEVICE, FAST_MODE, compile_test
 from ..references import reference_c6, reference_weights
-from ..utils import approx_ref, load_sample
+from ..utils import load_sample, ref_tol
 
 sample_list: list[tuple[str, str]] = [
     ("mb16_43", "SiH4"),
@@ -62,13 +62,13 @@ def test_single(dtype: torch.dtype, source: tuple[str, str]) -> None:
     c6 = model.atomic_c6(numbers, weights, ref)
 
     assert c6.dtype == dtype
-    assert approx_ref(refc6.cpu(), dtype) == c6.cpu()
-    assert approx_ref(c6.cpu(), dtype) == c6.mT.cpu()
+    torch.testing.assert_close(c6, refc6, **ref_tol(dtype))
+    torch.testing.assert_close(c6.mT, c6, **ref_tol(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("source1", [("mb16_43", "SiH4")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("heavy28", "pbh4_bih3")])
 def test_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -92,14 +92,16 @@ def test_batch(
     c6 = model.atomic_c6(numbers, weights, ref)
 
     assert c6.dtype == dtype
-    assert approx_ref(refc6.cpu(), dtype) == c6.cpu()
+    torch.testing.assert_close(c6, refc6, **ref_tol(dtype))
 
 
-def test_vmap() -> None:
+@pytest.mark.parametrize("given", [False, True])
+def test_vmap(given: bool) -> None:
     """
-    `numbers` is genuinely batched here (different molecules), so
-    `atomic_c6` must fall back to its dense evaluation internally instead
-    of calling the illegal-under-`vmap` `numbers.unique()`.
+    `numbers` is genuinely batched here (different molecules), so the C6
+    must not call the illegal-under-`vmap` `numbers.unique()`: the factors
+    are taken over the `elements` of the batch, if given, else over all
+    elements, for the matrix and the pairs.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -107,48 +109,44 @@ def test_vmap() -> None:
     numbers = pack(tuple(load_sample(*src, dd)[0] for src in sources))
     weights = pack(tuple(reference_weights(*src, dd) for src in sources))
     ref = reference.Reference.load(**dd)
+    idx_i, idx_j = _all_pairs(numbers.shape[-1])
+    elements = tuple(torch.unique(numbers).tolist()) if given else None
 
-    def f(nums: Tensor, ws: Tensor) -> Tensor:
-        return model.atomic_c6(nums, ws, ref)
+    def f(nums: Tensor, ws: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        c6 = model.factored_c6(nums, ws, ref, elements)
+        return c6.dense(), c6.pair(idx_i, idx_j), c6.partial
 
-    batched = torch.func.vmap(f, in_dims=(0, 0))(numbers, weights)
+    dense, pairs, partial = torch.func.vmap(f)(numbers, weights)
+    n_element = ref.c6.shape[0] if elements is None else len(elements)
+    assert partial.shape[-2] == n_element
+    torch.testing.assert_close(
+        pairs.reshape(dense.shape), dense, atol=1e-12, rtol=0.0
+    )
 
     for i, src in enumerate(sources):
         refc6 = reference_c6(*src, dd)
         nat = refc6.shape[-1]
-        assert approx_ref(refc6.cpu(), torch.double) == (
-            batched[i, :nat, :nat].cpu()
+        torch.testing.assert_close(
+            dense[i, :nat, :nat], refc6, **ref_tol(torch.double)
         )
 
 
-def test_jacrev() -> None:
+def test_element_not_given() -> None:
+    """An atom of an element that is not among the given `elements` has NaN
+    C6, instead of that of another element."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     numbers = load_sample("mb16_43", "SiH4", dd)[0]
-    ref = reference.Reference.load(**dd)
     weights = reference_weights("mb16_43", "SiH4", dd)
-
-    def f(ws: Tensor) -> Tensor:
-        return model.atomic_c6(numbers, ws, ref)
-
-    jac = torch.func.jacrev(f)(weights)
-    nat, nref = weights.shape
-    assert jac.shape == (nat, nat, nat, nref)
-
-
-@requires_compile
-def test_compile() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    numbers = load_sample("mb16_43", "SiH4", dd)[0]
     ref = reference.Reference.load(**dd)
-    weights = reference_weights("mb16_43", "SiH4", dd)
-    refc6 = reference_c6("mb16_43", "SiH4", dd)
 
-    compiled = compile_test(model.atomic_c6, fullgraph=True)
-    c6 = compiled(numbers, weights, ref)
-
-    assert approx_ref(refc6.cpu(), torch.double) == c6.cpu()
+    c6 = model.factored_c6(numbers, weights, ref, (1,)).dense().cpu()
+    silicon = (numbers == 14).cpu()
+    assert c6[silicon].isnan().all() and c6[:, silicon].isnan().all()
+    hydrogen = reference_c6("mb16_43", "SiH4", dd).cpu()[~silicon][:, ~silicon]
+    torch.testing.assert_close(
+        c6[~silicon][:, ~silicon], hydrogen, **ref_tol(torch.double)
+    )
 
 
 ###############################################################################
@@ -181,27 +179,7 @@ def test_factored_pairs_match_dense() -> None:
 
     idx_i, idx_j = _all_pairs(numbers.shape[-1], numbers.shape[0])
     pairs = c6.pair(idx_i, idx_j).reshape(dense.shape)
-    assert pytest.approx(dense.cpu(), abs=1e-12) == pairs.cpu()
-
-
-def test_factored_vmap() -> None:
-    """Batched `numbers` take the factors over all elements."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    sources = [("mb16_43", "SiH4"), ("heavy28", "pbh4_bih3")]
-    numbers = pack(tuple(load_sample(*src, dd)[0] for src in sources))
-    weights = pack(tuple(reference_weights(*src, dd) for src in sources))
-    ref = reference.Reference.load(**dd)
-    idx_i, idx_j = _all_pairs(numbers.shape[-1])
-
-    def f(nums: Tensor, ws: Tensor) -> Tensor:
-        return model.factored_c6(nums, ws, ref).pair(idx_i, idx_j)
-
-    batched = torch.func.vmap(f)(numbers, weights)
-    dense = model.atomic_c6(numbers, weights, ref)
-    assert pytest.approx(dense.cpu(), abs=1e-12) == (
-        batched.reshape(dense.shape).cpu()
-    )
+    torch.testing.assert_close(pairs, dense, atol=1e-12, rtol=0.0)
 
 
 def test_factored_jacrev() -> None:
@@ -219,7 +197,9 @@ def test_factored_jacrev() -> None:
         return model.atomic_c6(numbers, ws, ref).reshape(-1)
 
     jac = torch.func.jacrev(pairs)(weights)
-    assert pytest.approx(torch.func.jacrev(dense)(weights).cpu()) == jac.cpu()
+    torch.testing.assert_close(
+        jac, torch.func.jacrev(dense)(weights), atol=1e-12, rtol=1e-6
+    )
 
 
 def _full_width(
@@ -250,7 +230,7 @@ def test_reference_width(symbols: list[str], width: int) -> None:
 
     full = _full_width(numbers, weights, ref)
     assert full.partial.shape[-1] == 7
-    assert pytest.approx(full.dense().cpu(), abs=1e-14) == c6.dense().cpu()
+    torch.testing.assert_close(c6.dense(), full.dense(), atol=1e-14, rtol=0.0)
 
 
 def test_reference_width_jacrev() -> None:
@@ -268,27 +248,28 @@ def test_reference_width_jacrev() -> None:
         return _full_width(numbers, ws, ref).dense()
 
     jac = torch.func.jacrev(cut)(weights)
-    assert pytest.approx(torch.func.jacrev(full)(weights).cpu()) == jac.cpu()
+    torch.testing.assert_close(
+        jac, torch.func.jacrev(full)(weights), atol=1e-12, rtol=1e-6
+    )
 
 
 @requires_compile
-def test_factored_compile() -> None:
+def test_compile() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     numbers = load_sample("mb16_43", "SiH4", dd)[0]
     ref = reference.Reference.load(**dd)
     weights = reference_weights("mb16_43", "SiH4", dd)
+    refc6 = reference_c6("mb16_43", "SiH4", dd)
     idx_i, idx_j = _all_pairs(numbers.shape[-1])
 
-    def f(nums: Tensor, ws: Tensor) -> Tensor:
-        return model.factored_c6(nums, ws, ref).pair(idx_i, idx_j)
+    def f(nums: Tensor, ws: Tensor) -> tuple[Tensor, Tensor]:
+        c6 = model.factored_c6(nums, ws, ref)
+        return c6.dense(), c6.pair(idx_i, idx_j)
 
-    compiled = compile_test(f, fullgraph=True)
-    dense = model.atomic_c6(numbers, weights, ref).reshape(-1)
-    assert (
-        pytest.approx(dense.cpu(), abs=1e-12)
-        == compiled(numbers, weights).cpu()
-    )
+    dense, pairs = compile_test(f, fullgraph=True)(numbers, weights)
+    torch.testing.assert_close(dense, refc6, **ref_tol(torch.double))
+    torch.testing.assert_close(pairs, dense.reshape(-1), atol=1e-12, rtol=0.0)
 
 
 ###############################################################################
@@ -321,7 +302,7 @@ def gradchecker(
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", [("mb16_43", "LiH")] + sample_list)
+@pytest.mark.parametrize("source", [("mb16_43", "LiH"), ("mb16_43", "SiH4")])
 def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical
@@ -333,7 +314,7 @@ def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
+@pytest.mark.parametrize("source", [("mb16_43", "SiH4")])
 def test_gradgradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical

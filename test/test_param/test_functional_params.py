@@ -30,12 +30,18 @@ def test_canonical_tpss0_bj() -> None:
     # TPSS0-D3BJ-ATM parameters, matching test/test_disp/test_dftd3.py::test_fail
     param = get_functional_params("tpss0", damping="bj", device=DEVICE)
 
-    assert param["a1"].cpu() == pytest.approx(0.3768)
-    assert param["s8"].cpu() == pytest.approx(1.2576)
-    assert param["a2"].cpu() == pytest.approx(4.5865)
-    assert param["s6"].cpu() == pytest.approx(1.0)
-    assert param["s9"].cpu() == pytest.approx(1.0)
-    assert param["alp"].cpu() == pytest.approx(14.0)
+    torch.testing.assert_close(
+        param["a1"].item(), 0.3768, atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        param["s8"].item(), 1.2576, atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        param["a2"].item(), 4.5865, atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(param["s6"].item(), 1.0, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(param["s9"].item(), 1.0, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(param["alp"].item(), 14.0, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize(

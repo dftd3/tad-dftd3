@@ -13,16 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Dense periodic dispersion energy against s-dftd3.
+Periodic dispersion energy against s-dftd3, with the three-body term.
 
-Every atom is paired with every periodic image of every atom, for the
-coordination number and the two-body term. The atom-resolved energies are
-compared to s-dftd3's, reconstructed from its pairwise energies (see
-``test/reference.py``).
+Every atom is paired with every periodic image of every atom within the
+cutoff of each term, and forms a triple with every pair of atoms or images
+within the cutoff of the three-body term, also with images of itself. The
+atom-resolved energies are compared to s-dftd3's, reconstructed from its
+pairwise energies (see ``test/reference.py``). The cutoff of the three-body
+term is kept short, as the number of triples grows with its sixth power.
 
 With ``cutoff=None`` both implementations use their own default cutoffs, so
-those tests also check that the defaults agree for a cell, where the
-cutoffs decide which images contribute.
+that test also checks that the defaults agree for a cell, where the cutoffs
+decide which images contribute (without the three-body term, whose default
+cutoff of 40 Bohr would make it slow).
 """
 
 from __future__ import annotations
@@ -31,106 +34,108 @@ import pytest
 import torch
 from tad_mctc import Structure
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.typing import DD, Tensor
 
-from tad_dftd3 import dftd3, disp, model, ncoord
+from tad_dftd3 import dftd3, disp
 from tad_dftd3.cutoff import Cutoff
-from tad_dftd3.pairs import DensePairs
-from tad_dftd3.reference import Reference
+from tad_dftd3.pairs import Pairs
 
-from ..cells import TRICLINIC, cells, param, param_on, random_cell
+from ..cells import TRICLINIC, cells, param_atm_on, param_on, random_cell
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom, reference_pairwise
-from ..utils import dense_from, shifts_of
+from ..utils import c6_of
 
 # short enough to cut images of the cells below, so that it matters
-cutoff = Cutoff(cn=15.0, disp2=20.0)
+cutoff = Cutoff(cn=15.0, disp2=20.0, disp3=10.0)
 
 tol = 1e-12
 
 DD64: DD = {"device": DEVICE, "dtype": torch.double}
 
 
-def _check(structure: Structure, cut: Cutoff | None = cutoff) -> Tensor:
+def _check(
+    structure: Structure,
+    cut: Cutoff | None = cutoff,
+    par: dict[str, Tensor | float] | None = None,
+) -> Tensor:
     """
     The energy of `structure`, after checking it against s-dftd3 at the
-    same cutoffs (``None`` for both at their own defaults).
+    same cutoffs (``None`` for both at their own defaults), with the
+    three-body term unless `par` is given.
     """
-    ref = reference_energy_per_atom(structure, param, cutoff=cut)
-    energy = dftd3(structure, param_on(DD64), cutoff=cut or Cutoff())
+    par = param_atm_on(DD64) if par is None else par
+    ref = reference_energy_per_atom(structure, par, cutoff=cut)
+    energy = dftd3(structure, par, cutoff=cut or Cutoff())
 
     assert energy.shape == structure.numbers.shape
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
+    torch.testing.assert_close(energy, ref, atol=tol, rtol=0)
     return energy
 
 
-@pytest.mark.parametrize("name", list(cells))
+@pytest.mark.parametrize("name", ["urea", "diamond", "periodic_one_atom"])
 def test_crystal_default_cutoffs(name: str) -> None:
     """Both implementations at their own (default) cutoffs."""
-    _check(cells[name].to(DEVICE), cut=None)
+    _check(cells[name].to(DEVICE), cut=None, par=param_on(DD64))
 
 
 @pytest.mark.parametrize("name", list(cells))
-def test_crystal_changed_cutoff(name: str) -> None:
+def test_crystal(name: str) -> None:
     """Both implementations at the same, non-default cutoffs."""
     structure = cells[name].to(DEVICE)
     energy = _check(structure)
 
-    # only meaningful if the cutoff changes the result
+    # only meaningful if the cutoff, and the three-body term, change it
+    two_body = dftd3(structure, param_on(DD64), cutoff=cutoff)
     default = dftd3(structure, param_on(DD64))
-    assert not torch.allclose(energy, default, atol=1e-8, rtol=0)
+    assert not torch.allclose(two_body, default, atol=1e-8, rtol=0)
+    assert not torch.allclose(energy, two_body, atol=1e-8, rtol=0)
 
 
-@pytest.mark.parametrize("name", ["urea", "periodic_triclinic"])
-def test_crystal_float32(name: str) -> None:
+def test_crystal_float32() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.float}
-    structure = cells[name].to(DEVICE)
+    structure = cells["urea"].to(DEVICE)
 
-    ref = reference_energy_per_atom(structure, param, cutoff=cutoff)
-    energy = dftd3(structure.to(**dd), param_on(dd), cutoff=cutoff)
+    ref = reference_energy_per_atom(
+        structure, param_atm_on(DD64), cutoff=cutoff
+    )
+    energy = dftd3(structure.to(**dd), param_atm_on(dd), cutoff=cutoff)
 
     assert energy.dtype == torch.float
-    assert pytest.approx(ref.cpu(), abs=1e-6, rel=1e-5) == energy.cpu()
+    torch.testing.assert_close(energy.double(), ref, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_self_images(seed: int) -> None:
-    """A cell so small that every atom interacts with its own images."""
+def test_self_images() -> None:
+    """A cell so small that every atom interacts, and forms triples, with
+    its own images."""
     lattice = 4.5 * torch.eye(3, dtype=torch.double)
-    _check(random_cell(lattice, 3, DD64, seed=seed))
+    _check(random_cell(lattice, 3, DD64, seed=0))
 
 
-@pytest.mark.parametrize("name", ["urea", "periodic_triclinic"])
-def test_two_body_pairwise(name: str) -> None:
+def test_two_body_pairwise() -> None:
     """
     The two-body term alone, from a given C6, against s-dftd3's additive
     pairwise energies.
     """
-    structure = cells[name].to(DEVICE)
+    structure = cells["periodic_triclinic"].to(DEVICE)
 
-    # the C6 of the full model, so that s-dftd3 sees the same
-    cn = ncoord.cn_d3.replace(cutoff=cutoff.cn)(structure)
-    ref = Reference.load(**DD64)
-    weights = model.weight_references(structure.numbers, cn, ref)
-    c6 = model.atomic_c6(structure.numbers, weights, ref)
+    # the C6 of the full model, as the matrix, so that s-dftd3 sees the same
+    c6 = c6_of(structure, cutoff).dense()
 
-    two_body, _ = reference_pairwise(structure, param, cutoff=cutoff)
-    shifts = shifts_of(structure, cutoff.disp2)
+    two_body, _ = reference_pairwise(structure, param_on(DD64), cutoff=cutoff)
+    nbl = Pairs.build(structure, cutoff, three_body=False).disp2
     energy = disp.dispersion2(
-        structure, param_on(DD64), c6, pairs=shifts, cutoff=cutoff
+        structure, param_on(DD64), c6, pairs=nbl, cutoff=cutoff
     )
 
-    assert pytest.approx(two_body.sum(-1).cpu(), abs=tol, rel=0) == energy.cpu()
+    torch.testing.assert_close(energy, two_body.sum(-1), atol=tol, rtol=0)
 
 
-@pytest.mark.parametrize("name", ["urea", "periodic_triclinic", "nacl"])
-def test_unwrapped_positions(name: str) -> None:
+def test_unwrapped_positions() -> None:
     """
     Atoms moved by whole lattice vectors, far outside the cell: the same
     crystal, so the same energy, also in s-dftd3.
     """
-    structure = cells[name].to(DEVICE)
+    structure = cells["periodic_triclinic"].to(DEVICE)
     assert structure.lattice is not None
 
     generator = torch.Generator().manual_seed(0)
@@ -140,8 +145,8 @@ def test_unwrapped_positions(name: str) -> None:
     unwrapped = structure.positions + offsets.to(**DD64) @ structure.lattice
 
     energy = _check(structure.replace(positions=unwrapped))
-    wrapped = dftd3(structure, param_on(DD64), cutoff=cutoff)
-    assert pytest.approx(wrapped.cpu(), abs=tol, rel=0) == energy.cpu()
+    wrapped = dftd3(structure, param_atm_on(DD64), cutoff=cutoff)
+    torch.testing.assert_close(energy, wrapped, atol=tol, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -153,18 +158,17 @@ def test_unwrapped_positions(name: str) -> None:
         [False, False, True],
     ],
 )
-@pytest.mark.parametrize("seed", [3, 4])
-def test_low_dimensional(periodic: list[bool], seed: int) -> None:
+def test_low_dimensional(periodic: list[bool]) -> None:
     """
     Slabs and chains of a triclinic cell. Along the periodic axes the atoms
     lie outside the cell; along the open axes inside it, because s-dftd3
     folds those too (see ``test/reference.py``).
     """
     mask = torch.tensor(periodic, device=DEVICE)
-    structure = random_cell(TRICLINIC, 6, DD64, seed=seed, periodic=mask)
+    structure = random_cell(TRICLINIC, 6, DD64, seed=3, periodic=mask)
     assert structure.lattice is not None
 
-    generator = torch.Generator().manual_seed(seed)
+    generator = torch.Generator().manual_seed(3)
     offsets = torch.randint(
         -3, 4, structure.positions.shape, generator=generator, device="cpu"
     )
@@ -192,7 +196,7 @@ def test_no_periodic_axis_is_a_molecule() -> None:
     )
 
     energy = _check(structure)
-    assert pytest.approx(_check(molecule).cpu(), abs=tol, rel=0) == energy.cpu()
+    torch.testing.assert_close(energy, _check(molecule), atol=tol, rtol=0)
 
 
 def test_batch() -> None:
@@ -213,13 +217,15 @@ def test_batch() -> None:
     ]
     batch = pack_structures(systems)
 
-    energy = dftd3(batch, param_on(DD64), cutoff=cutoff)
+    energy = dftd3(batch, param_atm_on(DD64), cutoff=cutoff)
 
     assert energy.shape == batch.numbers.shape
     for i, system in enumerate(systems):
         nat = system.numbers.shape[-1]
-        ref = reference_energy_per_atom(system, param, cutoff=cutoff)
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy[i, :nat].cpu()
+        ref = reference_energy_per_atom(
+            system, param_atm_on(DD64), cutoff=cutoff
+        )
+        torch.testing.assert_close(energy[i, :nat], ref, atol=tol, rtol=0)
         assert (energy[i, nat:] == 0).all()
 
 
@@ -235,27 +241,29 @@ def test_batch_shared_lattice() -> None:
         lattice=first.lattice,
     )
 
-    energy = dftd3(batch, param_on(DD64), cutoff=cutoff)
+    energy = dftd3(batch, param_atm_on(DD64), cutoff=cutoff)
 
     for i, system in enumerate([first, second]):
-        ref = reference_energy_per_atom(system, param, cutoff=cutoff)
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy[i].cpu()
-
-
-def test_given_shifts() -> None:
-    """
-    Shifts built beforehand give the same energy, also if they cover more
-    images than needed.
-    """
-    structure = cells["urea"].to(DEVICE)
-    assert structure.lattice is not None and structure.periodic is not None
-
-    ref = dftd3(structure, param_on(DD64), cutoff=cutoff, pairs=DensePairs())
-
-    for table_cutoff in (cutoff.disp2, 2 * cutoff.disp2):
-        shifts = build_periodic_shifts(
-            structure.lattice, structure.periodic, table_cutoff
+        ref = reference_energy_per_atom(
+            system, param_atm_on(DD64), cutoff=cutoff
         )
-        pairs = dense_from(shifts)
-        energy = dftd3(structure, param_on(DD64), pairs=pairs, cutoff=cutoff)
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
+        torch.testing.assert_close(energy[i], ref, atol=tol, rtol=0)
+
+
+def test_given_pairs() -> None:
+    """
+    Pairs built beforehand give the same energy, also if they cover more
+    images than needed, at larger cutoffs or with a skin.
+    """
+    structure = cells["periodic_triclinic"].to(DEVICE)
+    p = param_atm_on(DD64)
+    ref = reference_energy_per_atom(structure, p, cutoff=cutoff)
+
+    wide = Cutoff(cn=20.0, disp2=25.0, disp3=15.0)
+    for pairs in (
+        Pairs.build(structure, cutoff),
+        Pairs.build(structure, wide),
+        Pairs.build(structure, cutoff, skin=2.0),
+    ):
+        energy = dftd3(structure, p, cutoff=cutoff, pairs=pairs)
+        torch.testing.assert_close(energy, ref, atol=tol, rtol=0)

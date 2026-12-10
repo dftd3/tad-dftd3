@@ -45,7 +45,6 @@ from .base import (
     DFTD_RADIUS_DEFAULTS,
     PairData,
     ThreeBodyDamping,
-    TripleData,
     TwoBodyDamping,
     scaled_radius,
 )
@@ -186,34 +185,31 @@ class KoideThreeBody(ThreeBodyDamping):
     )
     label: ClassVar[str] = "Koide damping of the three-body term"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
-        rs9 = self.value(param, "rs9")
-        screened = _screened(param)
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
+        r = pairs.distances
+        rpoly = scaled_radius(self, param, pairs.rdamp)
+        chi = _chi11(self.value(param, "rs9") * r / rpoly)
 
-        damp = torch.ones_like(triples.r)
-        overlap = torch.ones_like(triples.r)
-        positive = torch.ones_like(triples.r, dtype=torch.bool)
-        for r2, rdamp in (
-            (triples.r2ij, triples.rdampij),
-            (triples.r2ik, triples.rdampik),
-            (triples.r2jk, triples.rdampjk),
-        ):
-            r = torch.sqrt(r2)
-            rpoly = scaled_radius(self, param, rdamp)
-            chi = _chi11(rs9 * r / rpoly)
+        # dftd returns zero if an attenuation is not positive: a zero
+        # factor. Replaced before the square root, whose derivative at zero
+        # is infinite.
+        positive = chi > 0.0
+        damp = torch.sqrt(torch.where(positive, chi, 1.0))
+        damp = torch.where(positive, damp, torch.zeros_like(damp))
+        if not _screened(param):
+            return (damp,)
 
-            # dftd returns zero if an attenuation is not positive; replaced
-            # before the square root, whose derivative at zero is infinite
-            positive = positive & (chi > 0.0)
-            damp = damp * torch.sqrt(torch.where(chi > 0.0, chi, 1.0))
+        rsxc = self.value(param, "rsxc")
+        return damp, _slater_overlap(r, rsxc * rpoly)
 
-            if screened:
-                rsxc = self.value(param, "rsxc")
-                overlap = overlap * _slater_overlap(r, rsxc * rpoly)
+    def __call__(
+        self, products: tuple[Tensor, ...], param: DampingParam
+    ) -> Tensor:
+        d9 = self.value(param, "s9") * products[0]
+        if len(products) == 1:
+            return d9
 
-        d9 = self.value(param, "s9") * damp
-        if screened:
-            # the product of the pair overlaps as a proxy of the triple's
-            d9 = d9 * (1.0 - self.value(param, "sxc") * overlap)
-
-        return torch.where(positive, d9, torch.zeros_like(d9))
+        # the product of the pair overlaps as a proxy of the triple's
+        return d9 * (1.0 - self.value(param, "sxc") * products[1])

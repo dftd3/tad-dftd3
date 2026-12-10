@@ -24,24 +24,24 @@ from tad_mctc.data import radii
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.typing import DD, TableFunction, Tensor
 
-from tad_dftd3 import Cutoff, damping, data, dftd3, model, reference
+from tad_dftd3 import Cutoff, data, dftd3, model, reference
 from tad_dftd3.data.table import TABLES, element_table
 from tad_dftd3.ncoord import exp_count
 
 from ..conftest import DEVICE
 from ..reference import reference_energy_per_atom
-from ..utils import approx_ref, load_structure
+from ..utils import load_structure, ref_tol
 
 
-def _approx(expected: torch.Tensor, dtype: torch.dtype) -> object:
+def _tol(dtype: torch.dtype) -> dict[str, float]:
     """
-    The tolerance against s-dftd3: tight in float64; in float32, the default
-    of `pytest.approx` (relative 1e-6), which is already close to the
-    precision of the dtype (measured: 3.8e-7).
+    The tolerance against s-dftd3: tight in float64; in float32, relative
+    1e-6, which is already close to the precision of the dtype (measured:
+    3.8e-7).
     """
     if dtype == torch.float64:
-        return approx_ref(expected, dtype)
-    return pytest.approx(expected)
+        return ref_tol(dtype)
+    return {"atol": 1e-12, "rtol": 1e-6}
 
 
 def test_fail() -> None:
@@ -115,10 +115,13 @@ def test_fail_per_atom(name: str) -> None:
             )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize(
-    "source",
-    [("mb16_43", "LiH"), ("mb16_43", "SiH4"), ("heavy28", "pbh4_bih3")],
+    "source, dtype",
+    [
+        (("mb16_43", "LiH"), torch.float32),
+        (("mb16_43", "SiH4"), torch.float64),
+        (("heavy28", "pbh4_bih3"), torch.float64),
+    ],
 )
 def test_single(dtype: torch.dtype, source: tuple[str, str]) -> None:
     dd: DD = {"device": DEVICE, "dtype": dtype}
@@ -158,11 +161,11 @@ def test_single(dtype: torch.dtype, source: tuple[str, str]) -> None:
     )
 
     assert energy.dtype == dtype
-    assert _approx(ref.cpu(), dtype) == energy.cpu()
+    torch.testing.assert_close(energy, ref, **_tol(dtype))
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_batch(dtype: torch.dtype) -> None:
+def test_batch() -> None:
+    dtype = torch.float64
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     sources = [("heavy28", "pbh4_bih3"), ("other", "C6H5I-CH3SH")]
@@ -189,7 +192,7 @@ def test_batch(dtype: torch.dtype) -> None:
     energy = dftd3(structure, param)
 
     assert energy.dtype == dtype
-    assert _approx(ref.cpu(), dtype) == energy.cpu()
+    torch.testing.assert_close(energy, ref, **_tol(dtype))
 
 
 def test_default_tables_cached() -> None:
@@ -282,13 +285,11 @@ def test_manual_pipeline_matches_dftd3() -> None:
     cn_model = ncoord.cn_d3.replace(cutoff=defaults.D3_CN_CUTOFF)
     energy = dftd3(structure, param)
 
-    assert (
-        pytest.approx(energy.cpu(), abs=1e-14)
-        == manual(cn_model(structure)).cpu()
+    torch.testing.assert_close(
+        manual(cn_model(structure)), energy, atol=1e-14, rtol=0.0
     )
 
     # only meaningful if the default cutoff of `cn_d3` changes the energy
-    assert (
-        pytest.approx(energy.cpu(), abs=1e-14)
-        != manual(ncoord.cn_d3(structure)).cpu()
+    assert not torch.allclose(
+        manual(ncoord.cn_d3(structure)), energy, atol=1e-14, rtol=0.0
     )

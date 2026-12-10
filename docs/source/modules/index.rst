@@ -18,4 +18,5 @@ The following modules are contained with `tad-dftd3`.
    pairvalues
    reference
    threebody
+   tiles
    twobody

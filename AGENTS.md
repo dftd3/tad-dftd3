@@ -13,33 +13,146 @@ Bohr), single or batched.
 
 Molecules, batches and periodic cells are supported (a `Structure` with a
 `lattice`), including the three-body (ATM) term, which for a cell sums over
-an atom of the cell with two images, like s-dftd3. How the pairs of each
-term (coordination number `cn`, two-body `disp2`, ATM `disp3`) are
-enumerated is one `pairs.Pairs` value (see `CONTEXT.md`), the analogue of
-s-dftd3's `get_lattice_points`, built eagerly before the energy and either
-`DensePairs` (all pairs; for a cell one `PeriodicShifts` per term at its own
-cutoff) or `SparsePairs` (one `NeighborList` per term from one shared search,
-and for `disp3` the `TripleList` of its list), never mixed. `dftd3`/
-`D3Model`/`dispersion` take it as `pairs` (default: sparse for a cell,
-dense for a molecule, built per call); `dispersion2`/`dispersion3` take one
-entry (`TermPairs`) and dispatch on its type. Nothing in `pairs.py` is
-D3-specific: it is meant to be shared with D4. `SparsePairs.build` uses
-tad-mctc's `build_neighborlists` for its `stage` hook (the CLI
-timer). The triples grow as `cutoff**6`, but the dense molecular ATM is
-O(nat³) whatever the cutoff. `D3Model` passes C6 factored per atom
-(`model.AtomicC6`) and builds the `(nat, nat)` matrix only for dense pairs:
-over a list, a lookup in a matrix that needs a gradient creates one of its
-full size per chunk in the backward pass, so the sparse kernels take
-`pair(i, j)` (they still accept a matrix from a direct caller).
-The sparse ATM term runs over the triangles of its list: each triple holds
-its three sides as slots of the list, so distance, C6 and radii are formed
-once per pair, not per triple side (about 3x faster per MD step, eagerly,
-than recomputing them per triple). Built with the pairs, they are reused
-while `SparsePairs.stale` is false and are fixed-shape for
-`fullgraph`/`vmap`; `dispersion3` also accepts a bare list from a direct
-caller and builds them when called.
-Sparse and dense must agree; `test/test_neighborlist/` checks
-that, split into sparse molecular / periodic / ATM like tad-mctc's tests.
+an atom of the cell with two images, like s-dftd3. The pairs of each term
+(coordination number `cn`, two-body `disp2`, ATM `disp3`) are one
+`pairs.Pairs` value (see `CONTEXT.md`), the analogue of s-dftd3's
+`get_lattice_points`, built eagerly before the energy: one `NeighborList`
+for each pair term from one shared search, and for `disp3` its
+`tiles.Tiles`. There is no all-pairs (dense) evaluation: it was removed,
+for molecules too, in favour of one code path, and so was the three-body
+term over the triangles of a neighbour list (tad-mctc's `Triangles` of
+atoms), which the tiles replaced. `dftd3`/`D3Model`/`dispersion` take it as
+`pairs` (default: built per call); `dispersion2`/`dispersion3` take one
+entry (a `NeighborList` or the `Tiles`), which they require. For `vmap` over the systems of a
+batch, `Pairs.build_stacked` splits the lists of the one search of the
+batch by system (tad-mctc's `split_by_system`, padded to the largest
+system) and builds the tiles of every system at once, each numbered from
+zero, stacked at common sizes (`Tiles.build_stacked`, through tad-mctc's
+`Triangles.from_pairs` with a `system` per pair). Both builds record the
+elements of the structure as static `Pairs.elements`, which `D3Model` hands
+to the C6 step: under `vmap` and `torch.compile` it cannot find them
+(`torch.unique`), and without them it groups over all elements (about 2x
+slower forces under `vmap`). Nothing in `pairs.py` or `tiles.py` is
+D3-specific: they are meant to be shared with D4. `Pairs.build` uses
+tad-mctc's `build_neighborlists` for its `stage` hook (the CLI timer). The
+triangles grow as `cutoff**6` per atom. `D3Model` passes C6 factored per
+atom (`model.AtomicC6`): over a list, a lookup in a matrix that needs a
+gradient creates one of its full size per chunk in the backward pass, so
+the kernels take `pair(i, j)` (they still accept a matrix from a direct
+caller; `AtomicC6.dense()` is the matrix, a model output tested against
+s-dftd3).
+
+The tiles are clusters of at most eight atoms (recursive coordinate
+bisection within each system) and the pairs of clusters, with an image
+shift, of which a pair of atoms lies within the cutoff plus skin, built
+eagerly with their own `stale`. The clusters' graph is indexed by tad-mctc's
+`neighbor.triangles.Triangles` (`from_pairs`), and a triangle of atoms is an
+entry of one dense `8x8x8` block: of a triangle of clusters, of a tile with
+two of its atoms in one cluster, or of a cluster alone. Cluster 0 is
+padding only, and the padding entries of the index point at it, so they
+add nothing; the number of clusters follows from the number of atoms, and
+that of the tiles and of the clusters' triangles is rounded up. One atom
+crossing into another cluster adds or drops a whole tile, so rounding alone
+does not keep the shapes over the rebuilds of an MD: `Pairs.build(...,
+like=pairs)` keeps the sizes of the tiles before where the new ones fit
+and the capacities of the lists before as their least ones (tad-mctc's
+`min_capacity`), so they only grow, and a compiled MD step is not traced
+again for them (`test_reuse.py::test_compiled_once_over_rebuilds`, on
+urea, whose tiles change). `build_stacked` expands a lattice shared by the
+batch to one per system.
+`threebody.dispersion_atm` (the one function of the term, which
+`dispersion3` calls) evaluates it in one of three ways:
+
+- **Triton kernels** (`_tiled_kernels.py`, imported lazily, Triton is the
+  optional `[cuda]` extra), on CUDA, for the dampings of the native sum
+  (`threebody._native_damping`: the averaged zero
+  damping with its coefficient folded into `z`, and those that are a
+  product over the pairs, folded into `g`), forward and backward, as a
+  custom operator (`_tiled_kernels.tiled_atm`, `torch.library.custom_op`
+  `tad_dftd3::tiled_atm` with `register_autograd` and a backward operator,
+  opaque to `torch.compile`, also `fullgraph`) whose derivative is by the
+  pair factors `u`, `g`, `z` only; the factors themselves are formed in
+  torch, in chunks recomputed in the backward pass (`_Chunked`; compiled,
+  at once), so autograd still does C6, CN, lattice and parameters.
+- **The same blocks in PyTorch** (`threebody._dispersion_atm_blocks`),
+  wherever the kernels cannot run, chosen at the call
+  (`threebody._in_kernels`): on a CPU, without Triton, for another damping
+  (Koide), and under a `torch.func` transform or in forward mode
+  (`threebody._transformed`: `vmap`, `grad`, `jacrev`, `jacfwd`, `jvp`,
+  `hessian`, `forward_ad`, also around a compiled function), which the
+  operators have no rule for (`vmap` would raise, and forward mode give a
+  zero derivative without a word). It reads PyTorch's private counters
+  `torch._C._functorch.get_dynamic_layer_stack_depth()` and
+  `forward_ad._current_level`, which Dynamo reads too (a tensor's transform
+  cannot be seen under `torch.compile`). They take any damping (through
+  `atm_term`, broadcast over a block) and work under every transform and to
+  any order, on any device, in chunks of `max_triples` triangles
+  (`defaults.MAX_TRIPLES_CPU`/`_GPU`), each recomputed in the backward pass
+  under `checkpoint`. Eagerly (not under `torch.compile` or `vmap`), the
+  candidates of the clusters' triangles are cut to the real ones
+  (`compact=True`). Compiled on a GPU in `float32`, they are about 1.5x to
+  8x slower than the kernels; in `float64`, Inductor fuses the pair factors
+  into the block kernel of an energy without gradient and forms them per
+  triangle, slower than eagerly. On a CPU they are 1.5x to 5x faster than
+  the triangles of a list were in PyTorch, from about 100 atoms.
+- **tad-mctc's native sum** (`tad_mctc.neighbor.atm.atm_energy`), eagerly
+  on a CPU where the extension is requested (`TAD_MCTC_NATIVE`), for the
+  dampings of the kernels, not under `checkpoint` nor a `torch.func`
+  transform (`threebody._dispersion_atm_native`, asked with
+  `runs_natively` on the tiles' index): over the triangles of a neighbour
+  list at the cutoff that it searches for at each call (`Triangles.build`
+  of tad-mctc, a few percent of the sum), from the pair factors `u`, `g`,
+  `z`, which torch forms (in chunks, again in the backward pass, by
+  `_chunked`, about 40% less memory for forces of a large system) and
+  autograd differentiates; `create_graph` goes through torch; with a
+  gradient, one pass forms the energies and the sums of the backward pass
+  for equal weights, which the forces' backward pass scales. About 4x to 8x
+  faster than the blocks for energy and forces on one thread: until tad-mctc
+  has a native kernel over tiles, this is the one place that still builds
+  triangles of atoms. Nothing here selects it; `test_atm.py::test_native_*`
+  opt in, and the whole suite also passes with `TAD_MCTC_NATIVE=1`.
+
+The kernels' forward operator's sums for a gradient of ones are outputs,
+saved for the backward operator, which leaves them as they are and returns
+new gradients: overwriting them would save about 0.9 GB for forces of
+41,000 atoms, but a second backward pass of a kept graph
+(`retain_graph=True`, `gradcheck`) would then raise
+(`test_tiles.py::test_retained_graph`). `set_materialize_grads(False)` keeps
+autograd from forming zero gradients for them (about 1 GB for forces of
+41,000 atoms). After a change to an operator's schema, clear Inductor's
+cache (`/tmp/$USER/torchinductor_$USER`): a cached graph calls the old
+schema. Under `create_graph=True` (a second derivative), the backward pass
+of the operator runs no kernel: autograd differentiates the same energies
+in the blocks in PyTorch (`threebody._kernel_energy`, of the kernels'
+folded factors), with a graph of its own
+(`torch.autograd.function.once_differentiable` would instead silently drop
+the term from a Hessian: the incoming gradient of an energy needs none).
+Atomic adds make their sums non-reproducible at the last bits. As on the
+CPU, a forward pass whose factors need a gradient also forms the sums of
+the backward pass for a gradient of ones, which the backward pass scales if
+its gradient is the same on all atoms (that of a total energy).
+
+`test/test_neighborlist/` checks the term over tiles: the blocks against
+s-dftd3 for every system kind (`test_tiles.py::test_blocks_hold_every_triangle`,
+`test_atm.py`), under every transform and in chunks; the kernels on a GPU
+against the blocks (skipped without one or without Triton); and the reuse
+of pairs over rebuilds (`test_reuse.py`). The index itself is tested in
+tad-mctc, against brute force. Energies of cells, with the three-body term,
+are in `test/test_periodic/test_energy.py`, those of molecules in
+`test/test_disp/`; under `--cuda`, these run through the kernels.
+
+The tests keep one s-dftd3 comparison per system kind (molecule, padded
+batch, cell) and quantity, one test per transform and feature, and every
+check that raises; a new sample or parametrization must reach code or a
+case that no other test does.
+
+Every path computes in the dtype of the positions, `float32` or `float64`,
+with no mixed precision (no `float64` accumulation of `float32` terms).
+Where many terms go into one atom's energy, they are spread over copies of
+the energies that are summed at the end, which keeps `float32` within
+about 1e-6 of `float64`: 32 per chunk on a GPU (`threebody._LANES_GPU`,
+which also avoids atomic adds waiting on each other), 32 in the tiles'
+kernels (`_ENERGY_LANES`) and 8 per thread in tad-mctc's native sum.
 
 ## Transform compatibility
 
@@ -56,17 +169,20 @@ Everything in this package must be compatible with `torch.func.vmap`,
   rest as static context) and do not rebuild them with `replace` inside code
   that must be traced; Dynamo cannot trace `Node.replace`, nor methods like
   `dict.items()` on class-level dicts (use tuples).
-- Data-dependent work, such as building periodic image shifts or neighbour
-  lists, happens eagerly outside the graph and is passed in (`pairs`). Only
-  the pairs builds (`DensePairs.build`/`fill`, `SparsePairs.build`) call
-  `build_periodic_shifts`; `D3Model` fills missing dense shifts before the
-  first step, and the two- and three-body terms never build them (for them,
-  `None` means a molecule, and a cell without shifts raises). Only the
-  coordination number, given `None` for a cell, defers to tad-mctc's
-  `CNModel`, which builds them (as `test/utils.c6_of` relies on).
+- Data-dependent work, such as building neighbour lists and tiles, happens
+  eagerly outside the graph and is passed in (`pairs`). Only
+  `Pairs.build`/`build_stacked` (and `D3Model` when no pairs are given)
+  build them; the terms never search (but for tad-mctc's native sum on a
+  CPU, eagerly, see above). Under `vmap` and `torch.compile` the pairs must
+  be built beforehand; `jacrev`/`jacfwd` build them inline (tad-mctc
+  unwraps the transform), `test_tiles.py::test_built_under_transforms`.
 - A new feature needs a test under each transform where it applies (see
   `test/test_disp/test_compile.py`, `test/test_grad/`,
   `test/test_periodic/test_compile.py`).
+- The three-body term runs the kernels eagerly and compiled (a custom
+  operator), and the same blocks in PyTorch under a `torch.func` transform
+  (also compiled) and to second order, `test_tiles.py::test_transforms`
+  and `::test_second_derivative`.
 
 ## Validation
 
@@ -151,21 +267,19 @@ modules) over building a parallel benchmark or demo script.
 Public API is re-exported from `src/tad_dftd3/__init__.py`:
 `dftd3` (the top-level entry point), `Cutoff`, and the submodules `cutoff`,
 `damping`, `data`, `defaults`, `disp`, `model`, `ncoord`, `pairs`,
-`pairvalues`, `reference`, `threebody`, `twobody`.
+`pairvalues`, `reference`, `threebody`, `tiles`, `twobody`.
 
 The `tad_dftd3` command line (`cli/`) reuses tad-mctc's private
 `tad_mctc.cli` timer and sections, so it depends on the exact tad-mctc pin.
 It calls the steps of `D3Model` itself, in the order of `D3Model.__call__`,
 each in its own timed stage (and with `--compile` compiled once), over pairs
-built by the same `DensePairs.build`/`SparsePairs.build` (with their `stage`
-hook). So the order of the steps is written out twice, in `__call__` and in
+built by the same `Pairs.build` (with its `stage` hook). So the order of the steps is written out twice, in `__call__` and in
 the CLI; `test/test_cli/` checks the CLI's printed numbers against `dftd3`,
 which catches the two drifting apart. The library has no timing hook.
 
 The dispersion energy is assembled as a pipeline, each stage its own module.
 `D3Model.__call__` runs it step by step in s-dftd3's order (`environment`,
-`weights`, `coefficients`, the C6 matrix for dense pairs, `dispersion2`,
-`dispersion3`), each step a plain public method that can be called on its
+`weights`, `coefficients`, `dispersion2`, `dispersion3`), each step a plain public method that can be called on its
 own, and adds the two terms. Evaluation settings (`cutoff`, `max_triples`,
 `checkpoint`) are fields of the model, so the step calls read like the
 Fortran ones. `environment` returns an `Environment`, for D3 the
@@ -182,43 +296,48 @@ coordination number, so that D4 can add its charges there.
    `model.gaussian_log_weight`, which returns log-weights so that the
    normalization is a softmax (no float64 detour, no underflow).
 3. **Atomic C6** — `model.factored_c6` combines the weights with the
-   reference table into per-atom factors (`AtomicC6`); `dense()` (=
-   `model.atomic_c6`) is the `(nat, nat)` matrix the dense terms take.
+   reference table into per-atom factors (`AtomicC6`), which the terms take;
+   `dense()` (= `model.atomic_c6`) is the `(nat, nat)` matrix.
 4. **Damping** — a `damping.Damping` pairs a `TwoBodyDamping` (one class per
    s-dftd3 variant, e.g. `RationalTwoBody`, `ZeroTwoBody`) with an optional
    `ThreeBodyDamping`; both read one `DampingParam` through `value()`, which
-   supplies the variant's defaults and raises for a missing parameter. Both
-   are called by the kernels, per pair with a `PairData` and per triple with
-   a `TripleData` (like dftd's `get_3b_damp`, `s9` included); the kernels
-   own only geometry, masks and cutoffs. Every enumeration calls the
-   damping through one shared kernel, `twobody.pair_term` per pair and
-   `threebody.atm_term` per triple (damping, switch, mask; the dense
-   molecular ATM term too, its oracle is s-dftd3), so a change to how a
-   pair or triple is damped is made once. `ZeroThreeBodyD3` is the only
+   supplies the variant's defaults and raises for a missing parameter. The
+   two-body damping is called per pair with a `PairData`. The three-body
+   damping is separable over the three pairs of a triple, as every one of
+   dftd's (`get_3b_damp`): `factors(PairData)` gives one or more factors
+   per pair and `__call__(products)` the damping of a triple (`s9`
+   included) from their products over its three pairs. This is what makes
+   the term fast: `threebody.pair_factors` forms everything that costs
+   (square roots, powers, the switch, the cutoff as `g = 0`) once per pair
+   of the list, and `threebody.atm_term` only multiplies the factors of a
+   triple's three pairs (about 1.3x faster than gathering distances and
+   radii per triple, and less memory for the backward pass). A new
+   three-body damping must be separable in this way. The kernels own only
+   geometry, masks and cutoffs. The damping is called through one kernel
+   per term, `twobody.pair_term` per pair and `threebody.pair_factors` /
+   `threebody.atm_term` for the triples, so a change to how a pair or
+   triple is damped is made once. `ZeroThreeBodyD3` is the only
    three-body damping of s-dftd3 (dftd's `zero_avg` on D3's `rvdw` radii).
-   The data tuples carry two radii per pair, and each damping reads the one
+   `PairData` carries two radii per pair, and each damping reads the one
    it is defined with: `rvdw` (s-dftd3's zero, mzero, `ZeroThreeBodyD3`) or the
    model radius `rdamp = sqrt(3 r4r2_i r4r2_j)`, as in D4 (the dampings
    ported from the Fortran `dftd` project, which scale it to
    `a1 * rdamp + a2` with dftd's defaults 1 and 0). This prepares a general
    tad-dftd where each model supplies `rdamp`. The C6 and radii of the pairs
-   are formed in one module, `pairvalues`, for both terms and every
-   enumeration: `pair_radii` for all pairs (dense), `slot_values` for the
-   slots of a list (sparse, with its conventions: flat batch, phantom atom).
-   The radii stay a named `PairRadii` up to `TripleData`/`PairData`; never
+   are formed in one module, `pairvalues`, for both terms: `slot_values` for
+   the slots of a list (with its conventions: flat batch, phantom atom).
+   The radii stay a named `PairRadii` up to `PairData`; never
    stack them into an unnamed axis. dftd is work in progress: its
    ports have no reference values and Koide is untested, on purpose; tests
    must not depend on dftd output yet.
 5. **Assembly** — `disp.dispersion` (from given C6) runs the term steps of
    `D3Model`: `dispersion2` and, if the damping has a three-body part,
-   `dispersion3`; `disp.dftd3` (= `D3Model()(...)`) runs all steps. Each term has
-   one function per way of enumerating its pairs, with no dispatch inside
-   them, in one module per term next to its shared kernel: `twobody` (the
-   dense sum and `dispersion2_sparse`) and `threebody` (`dispersion_atm`
-   for a molecule, `dispersion_atm_periodic` and `dispersion_atm_sparse`).
-   `disp` is the flow only: `dispersion2`/`dispersion3` there choose among them by the
-   type of `pairs` only. `damping/` holds only the dampings
-   (`damping.dispersion_atm` is a re-export of the name released in 0.7.0).
+   `dispersion3`; `disp.dftd3` (= `D3Model()(...)`) runs all steps. Each term
+   lives in its own module next to its kernel: `twobody`
+   (`dispersion2`, over a list) and `threebody` (`dispersion_atm`, over
+   `Tiles`). There is one function per term,
+   without a suffix for how it is evaluated. `disp` is the flow only. `damping/` holds only
+   the dampings.
 
 `cutoff.Cutoff` holds one real-space cutoff per term (`cn`, `disp2`, `disp3`)
 since they decay at different rates (exponential, R⁻⁶, R⁻⁹ respectively) —

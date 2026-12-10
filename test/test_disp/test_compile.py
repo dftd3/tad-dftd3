@@ -29,6 +29,7 @@ from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import data, dftd3, disp
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE, compile_test
 from ..utils import load_sample
@@ -55,6 +56,8 @@ pytestmark = pytest.mark.usefixtures("reset_dynamo")
 
 
 tol = 1e-8
+
+DD64: DD = {"device": DEVICE, "dtype": torch.double}
 
 names = [("mb16_43", "SiH4")]
 
@@ -84,21 +87,33 @@ def _setup(
 @pytest.mark.parametrize("source", names)
 def test_fullgraph(source: tuple[str, str]) -> None:
     """
-    A single graph, from a cold start: a graph-breaking compile earlier in the
-    same process runs the untraceable code eagerly and can leave state behind
-    that lets a later `fullgraph=True` pass.
+    A single graph, from a cold start (a graph-breaking compile earlier in
+    the same process runs the untraceable code eagerly and can leave state
+    behind that lets a later `fullgraph=True` pass), with cutoffs short
+    enough to cut pairs and triples of this molecule: the cutoffs reach the
+    coordination number and both dispersion terms.
     """
-
     numbers, positions, param = _setup(source)
+    cutoff = Cutoff(cn=4.0, disp2=6.0, disp3=6.0)
+    structure = Structure(numbers=numbers, positions=positions)
 
-    ref = dftd3(Structure(numbers=numbers, positions=positions), param)
+    # built beforehand: data dependent
+    pairs = Pairs.build(structure, cutoff)
+
+    ref = dftd3(structure, param, cutoff=cutoff)
     compiled = compile_test(
-        lambda n, p: dftd3(Structure(numbers=n, positions=p), param),
+        lambda n, p, pr: dftd3(
+            Structure(numbers=n, positions=p), param, cutoff=cutoff, pairs=pr
+        ),
         fullgraph=True,
     )
-    out = compiled(numbers, positions)
+    out = compiled(numbers, positions, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
+
+    # only meaningful if the cutoffs change the result
+    default = dftd3(structure, param)
+    assert not torch.allclose(ref, default, atol=1e-10, rtol=0)
 
 
 @requires_compile
@@ -116,105 +131,81 @@ def test_fullgraph_vmap_jacrev() -> None:
     positions = pack([load_sample(*src, dd)[1] for src in sources])
     r4r2 = data.R4R2(**dd)
 
-    def energy(n: Tensor, p: Tensor, t: Tensor) -> Tensor:
+    # the pairs of each system, built beforehand and batched with it
+    pairs = Pairs.build_stacked(
+        Structure(numbers=numbers, positions=positions), Cutoff()
+    )
+
+    def energy(n: Tensor, p: Tensor, t: Tensor, pr: Pairs) -> Tensor:
         return dftd3(
-            Structure(numbers=n, positions=p), param, r4r2_table=t
+            Structure(numbers=n, positions=p), param, r4r2_table=t, pairs=pr
         ).sum(-1)
 
     grad = torch.func.vmap(
-        torch.func.jacrev(energy, argnums=(1, 2)), in_dims=(0, 0, None)
+        torch.func.jacrev(energy, argnums=(1, 2)), in_dims=(0, 0, None, 0)
     )
-    ref = grad(numbers, positions, r4r2)
-    out = compile_test(grad, fullgraph=True)(numbers, positions, r4r2)
+    ref = grad(numbers, positions, r4r2, pairs)
+    out = compile_test(grad, fullgraph=True)(numbers, positions, r4r2, pairs)
 
     for r, o in zip(ref, out):
-        assert pytest.approx(r.cpu(), abs=tol) == o.cpu()
+        torch.testing.assert_close(o, r, atol=tol, rtol=0.0)
 
 
 @requires_compile
 @pytest.mark.parametrize("source", names)
-def test_fullgraph_changed_cutoff(source: tuple[str, str]) -> None:
-    """
-    A single graph with cutoffs short enough to cut pairs and triples of
-    this molecule: the cutoffs reach the coordination number and both
-    dispersion terms.
-    """
-
-    numbers, positions, param = _setup(source)
-    cutoff = Cutoff(cn=4.0, disp2=6.0, disp3=6.0)
-
-    structure = Structure(numbers=numbers, positions=positions)
-    ref = dftd3(structure, param, cutoff=cutoff)
-    compiled = compile_test(
-        lambda n, p: dftd3(
-            Structure(numbers=n, positions=p), param, cutoff=cutoff
-        ),
-        fullgraph=True,
-    )
-    out = compiled(numbers, positions)
-
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
-
-    # only meaningful if the cutoffs change the result
-    default = dftd3(structure, param)
-    assert not torch.allclose(ref, default, atol=1e-10, rtol=0)
-
-
-@requires_compile
-@pytest.mark.parametrize("source", names)
-def test_fullgraph_skips_atm_for_float_s9(
+def test_fullgraph_float_s9(
     source: tuple[str, str], dispersion3_calls: list[int]
 ) -> None:
     """
-    A Python number `s9 = 0.0` is a constant to the trace, so the three-body
-    term is not evaluated under `fullgraph=True`, unlike a tensor `s9`.
+    A Python number `s9` is a constant to the trace: for `s9 = 0.0` the
+    three-body term is not evaluated under `fullgraph=True`, unlike for a
+    tensor `s9` of zero, and `s9 = 1.0` gives the energy of a tensor.
     """
     numbers, positions, param = _setup(source, 0.0)
-    ref = dftd3(Structure(numbers=numbers, positions=positions), param)
+    structure = Structure(numbers=numbers, positions=positions)
+    ref = dftd3(structure, param)
     dispersion3_calls.clear()  # a tensor `s9`, even zero, has the term
+
+    # the triangles too, which only a tensor `s9` uses
+    pairs = Pairs.build(structure, Cutoff())
 
     param_float = {**param, "s9": 0.0}
     compiled = compile_test(
-        lambda n, p: dftd3(Structure(numbers=n, positions=p), param_float),
+        lambda n, p, pr: dftd3(
+            Structure(numbers=n, positions=p), param_float, pairs=pr
+        ),
         fullgraph=True,
     )
-    out = compiled(numbers, positions)
+    out = compiled(numbers, positions, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
     assert len(dispersion3_calls) == 0
 
     # a tensor `s9` of zero is traced, so the term is evaluated
     torch._dynamo.reset()  # pylint: disable=protected-access
     compiled = compile_test(
-        lambda n, p: dftd3(Structure(numbers=n, positions=p), param),
+        lambda n, p, pr: dftd3(
+            Structure(numbers=n, positions=p), param, pairs=pr
+        ),
         fullgraph=True,
     )
-    out = compiled(numbers, positions)
+    out = compiled(numbers, positions, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
     assert len(dispersion3_calls) > 0
 
-
-@requires_compile
-@pytest.mark.parametrize("source", names)
-def test_fullgraph_float_s9(source: tuple[str, str]) -> None:
-    """A Python number `s9 = 1.0` gives the same energy as a tensor."""
-    numbers, positions, param = _setup(source)
-    structure = Structure(numbers=numbers, positions=positions)
-    ref = dftd3(structure, param)
-
-    param_float = {**param, "s9": 1.0}
-    assert (
-        pytest.approx(ref.cpu(), abs=tol) == dftd3(structure, param_float).cpu()
-    )
-
+    # `s9 = 1.0` as a number, against the tensor
+    torch._dynamo.reset()  # pylint: disable=protected-access
+    param_one = {**param, "s9": torch.tensor(1.0, **DD64)}
+    ref = dftd3(structure, param_one)
     compiled = compile_test(
-        lambda n, p: dftd3(Structure(numbers=n, positions=p), param_float),
+        lambda n, p, pr: dftd3(
+            Structure(numbers=n, positions=p), {**param, "s9": 1.0}, pairs=pr
+        ),
         fullgraph=True,
     )
-    out = compiled(numbers, positions)
-
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    out = compiled(numbers, positions, pairs)
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
 
 
 @requires_compile
@@ -223,17 +214,19 @@ def test_float_s9_as_argument(
     source: tuple[str, str], dispersion3_calls: list[int]
 ) -> None:
     """
-    As in the README, the `Structure` and `param` with `s9 = 0.0` are
-    arguments of the compiled function, not captured: the three-body term
-    is still skipped.
+    As in the README, the `Structure`, `param` with `s9 = 0.0` and the
+    pairs (built beforehand, without the three-body term) are arguments of
+    the compiled function, not captured: the three-body term is still
+    skipped.
     """
     numbers, positions, param = _setup(source, 0.0)
     structure = Structure(numbers=numbers, positions=positions)
     ref = dftd3(structure, param)
     dispersion3_calls.clear()  # a tensor `s9`, even zero, has the term
 
+    pairs = Pairs.build(structure, Cutoff(), three_body=False)
     compiled = compile_test(dftd3, fullgraph=True)
-    out = compiled(structure, {**param, "s9": 0.0})
+    out = compiled(structure, {**param, "s9": 0.0}, pairs=pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
     assert len(dispersion3_calls) == 0

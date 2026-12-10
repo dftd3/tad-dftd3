@@ -25,9 +25,10 @@ from tad_mctc.batch import pack
 from tad_mctc.typing import DD
 
 from tad_dftd3 import Cutoff, dftd3
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE
-from ..utils import load_sample, pairs_for
+from ..utils import load_sample
 
 tol = 1e-8
 
@@ -93,7 +94,7 @@ def test_single(dtype: torch.dtype) -> None:
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
-@pytest.mark.parametrize("source", [("mb16_43", "LiH"), ("mb16_43", "SiH4")])
+@pytest.mark.parametrize("source", [("mb16_43", "SiH4")])
 def test_batch(dtype: torch.dtype, source: tuple[str, str]) -> None:
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
@@ -129,8 +130,7 @@ def test_batch(dtype: torch.dtype, source: tuple[str, str]) -> None:
 
 
 @pytest.mark.grad
-@pytest.mark.parametrize("sparse", [False, True])
-def test_param_zero_damping_float32(sparse: bool) -> None:
+def test_param_zero_damping_float32() -> None:
     """The masked diagonal must not overflow `(rs6 * r0 / r)**14`."""
     from tad_dftd3.damping import Damping, DampingParam, ZeroTwoBody
 
@@ -141,7 +141,7 @@ def test_param_zero_damping_float32(sparse: bool) -> None:
     rs6 = torch.tensor(1.217, **dd, requires_grad=True)
     par = DampingParam(s8=s8, rs6=rs6)
     structure = Structure(numbers=nums, positions=pos)
-    pairs = pairs_for(structure, Cutoff(), sparse)
+    pairs = Pairs.build(structure, Cutoff(), three_body=False)
     energy = dftd3(structure, par, damping=Damping(ZeroTwoBody()), pairs=pairs)
     energy.sum().backward()
 

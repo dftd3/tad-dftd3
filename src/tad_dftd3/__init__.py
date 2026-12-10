@@ -89,6 +89,7 @@ from . import (
     param,
     reference,
     threebody,
+    tiles,
     twobody,
 )
 from .__version__ import __version__
@@ -147,6 +148,7 @@ __all__ = [
     "param",
     "reference",
     "threebody",
+    "tiles",
     "twobody",
     "__version__",
 ]

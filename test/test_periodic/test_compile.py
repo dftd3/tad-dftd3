@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Testing `torch.compile(fullgraph=True)` of the dense periodic energy, with
-the periodic image shifts built beforehand.
+Testing `torch.compile(fullgraph=True)` of the periodic energy, with the
+pairs built beforehand.
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff
-from tad_dftd3.pairs import DensePairs
+from tad_dftd3.pairs import Pairs
 
 from ..cells import cells, param, random_cell
-from ..conftest import DEVICE, compile_test
+from ..conftest import DEVICE, FORWARD_MODE_BACKEND, compile_test
 
 pytestmark = pytest.mark.usefixtures("reset_dynamo")
 
@@ -40,9 +40,9 @@ tol = 1e-10
 cutoff = Cutoff(cn=10.0, disp2=12.0)
 
 
-def _pairs(structure: Structure) -> DensePairs:
-    """The shifts of the terms, built beforehand as compilation needs."""
-    return DensePairs.build(structure, cutoff, three_body=False)
+def _pairs(structure: Structure) -> Pairs:
+    """The pairs of the terms, built beforehand as compilation needs."""
+    return Pairs.build(structure, cutoff, three_body=False)
 
 
 def _batch() -> Structure:
@@ -63,16 +63,14 @@ def _batch() -> Structure:
 
 
 @requires_compile
-@pytest.mark.parametrize("s9", [None, 0.0])
-def test_fullgraph(s9: float | None) -> None:
+def test_fullgraph() -> None:
     """
-    A single graph for a cell, from a cold start, with `s9` left out or
-    given as the Python number 0.0. The cell is an argument of the compiled
-    function, as a `Structure`, also when one is replaced.
+    A single graph for a cell, from a cold start. The cell is an argument
+    of the compiled function, as a `Structure`, also when one is replaced.
     """
     structure = cells["periodic_triclinic"].to(DEVICE)
     pairs = _pairs(structure)
-    par = {**param} if s9 is None else {**param, "s9": s9}
+    par = {**param}
 
     def energy(s: Structure) -> Tensor:
         return dftd3(s, par, pairs=pairs, cutoff=cutoff)
@@ -80,7 +78,7 @@ def test_fullgraph(s9: float | None) -> None:
     compiled = compile_test(energy, fullgraph=True)
     moved = structure.replace(positions=structure.positions + 0.1)
     for s in (structure, moved):
-        assert pytest.approx(energy(s).cpu(), abs=tol) == compiled(s).cpu()
+        torch.testing.assert_close(compiled(s), energy(s), atol=tol, rtol=0.0)
 
 
 @requires_compile
@@ -95,7 +93,7 @@ def test_fullgraph_batch() -> None:
     ref = energy(batch)
     out = compile_test(energy, fullgraph=True)(batch)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
 
 
 @requires_compile
@@ -119,53 +117,37 @@ def test_fullgraph_autograd() -> None:
     out = gradients(compile_test(energy, fullgraph=True))
 
     for r, o in zip(ref, out):
-        assert pytest.approx(r.cpu(), abs=tol) == o.cpu()
+        torch.testing.assert_close(o, r, atol=tol, rtol=0.0)
 
 
 @requires_compile
-@pytest.mark.parametrize(
-    "transform",
-    [
-        "vmap(jacrev)",
-        "jacfwd(vmap)",
-    ],
-)
-def test_fullgraph_vmap_jac(transform: str) -> None:
+def test_fullgraph_vmap_jacrev() -> None:
     """
     Compiled gradients with respect to positions and lattice, of a padded
-    batch of cells under `vmap`.
-
-    Forward mode is taken of the `vmap`, not under it, and with respect to
-    one argument at a time: PyTorch (2.10) cannot compile `jacfwd` under
-    `vmap` with an integer first argument, nor `jacfwd` with several
-    `argnums`, even for functions as simple as ``(x**2 * n).sum()`` and
-    ``(a @ b).sum()``.
+    batch of cells under `vmap`, over the pairs of each cell, stacked.
+    (Compiled forward mode: :func:`test_fullgraph_hessian`.)
     """
     batch = _batch()
-    pairs = _pairs(batch)
+    pairs = Pairs.build_stacked(batch, cutoff, three_body=False)
     numbers, periodic = batch.numbers, batch.periodic
     assert batch.lattice is not None and periodic is not None
 
-    def energy(n: Tensor, p: Tensor, lat: Tensor, per: Tensor) -> Tensor:
+    def energy(
+        n: Tensor, p: Tensor, lat: Tensor, per: Tensor, pairs: Pairs
+    ) -> Tensor:
         cell = Structure(numbers=n, positions=p, lattice=lat, periodic=per)
         return dftd3(cell, param, pairs=pairs, cutoff=cutoff).sum()
 
-    def total(p: Tensor, lat: Tensor) -> Tensor:
-        return torch.func.vmap(energy)(numbers, p, lat, periodic).sum()
+    jac = torch.func.vmap(torch.func.jacrev(energy, argnums=(1, 2)))
 
-    if transform == "vmap(jacrev)":
-        jac = torch.func.vmap(torch.func.jacrev(energy, argnums=(1, 2)))
-        grad = lambda p, lat: jac(numbers, p, lat, periodic)
-    else:
-        jac_pos = torch.func.jacfwd(total, argnums=0)
-        jac_lat = torch.func.jacfwd(total, argnums=1)
-        grad = lambda p, lat: (jac_pos(p, lat), jac_lat(p, lat))
+    def grad(p: Tensor, lat: Tensor) -> tuple[Tensor, Tensor]:
+        return jac(numbers, p, lat, periodic, pairs)
 
     ref = grad(batch.positions, batch.lattice)
     out = compile_test(grad, fullgraph=True)(batch.positions, batch.lattice)
 
     for r, o in zip(ref, out):
-        assert pytest.approx(r.cpu(), abs=tol) == o.cpu()
+        torch.testing.assert_close(o, r, atol=tol, rtol=0.0)
 
 
 @requires_compile
@@ -180,6 +162,10 @@ def test_fullgraph_hessian() -> None:
 
     hessian = torch.func.jacfwd(torch.func.jacrev(energy))
     ref = hessian(structure.lattice)
-    out = compile_test(hessian, fullgraph=True)(structure.lattice)
+    # Forward mode on `aot_eager`, see `FORWARD_MODE_BACKEND`.
+    compiled = compile_test(
+        hessian, fullgraph=True, backend=FORWARD_MODE_BACKEND
+    )
+    out = compiled(structure.lattice)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)

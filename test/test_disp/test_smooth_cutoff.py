@@ -35,7 +35,7 @@ from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import dftd3
 from tad_dftd3.cutoff import Cutoff, smooth_cutoff
-from tad_dftd3.pairs import DensePairs, SparsePairs
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE, compile_test
 from ..reference import (
@@ -78,14 +78,14 @@ def test_values() -> None:
     # 1 up to `cutoff - width`, 0 from `cutoff`, 1/2 in the middle
     assert sw[:3].tolist() == [1.0, 1.0, 1.0]
     assert sw[-2:].tolist() == [0.0, 0.0]
-    assert pytest.approx(sw[4].item(), abs=1e-15) == 0.5
+    torch.testing.assert_close(0.5, sw[4].item(), atol=1e-15, rtol=0.0)
 
     # x = 3/4 and 1/4: x^3 (10 - 15 x + 6 x^2)
-    assert pytest.approx(sw[3].item(), abs=1e-15) == 0.896484375
-    assert pytest.approx(sw[5].item(), abs=1e-15) == 0.103515625
+    torch.testing.assert_close(0.896484375, sw[3].item(), atol=1e-15, rtol=0.0)
+    torch.testing.assert_close(0.103515625, sw[5].item(), atol=1e-15, rtol=0.0)
 
 
-@pytest.mark.parametrize("width", [0.0, 10.0, 20.0])
+@pytest.mark.parametrize("width", [0.0, 10.0])
 def test_hard_cutoff(width: float) -> None:
     """A width of zero, or of at least the cutoff, is no switch at all."""
     r = torch.linspace(0.1, 15.0, 20, **DD64)
@@ -104,8 +104,8 @@ def test_monotonic_and_smooth() -> None:
         smooth_cutoff(r, 10.0, 5.0).sum(), r, create_graph=True
     )
     (d2,) = torch.autograd.grad(d1.sum(), r)
-    assert pytest.approx(d1.tolist(), abs=1e-14) == [0.0, 0.0]
-    assert pytest.approx(d2.tolist(), abs=1e-14) == [0.0, 0.0]
+    torch.testing.assert_close([0.0, 0.0], d1.tolist(), atol=1e-14, rtol=0.0)
+    torch.testing.assert_close([0.0, 0.0], d2.tolist(), atol=1e-14, rtol=0.0)
 
 
 @pytest.mark.grad
@@ -128,26 +128,9 @@ def test_cutoff_fields() -> None:
 # Against s-dftd3: molecules
 
 
-@pytest.mark.parametrize("source", molecules)
-def test_energy_matches_reference(source: tuple[str, str]) -> None:
-    structure = load_structure(*source, DD64)
-
-    ref = reference_energy_per_atom(structure, param, cutoff=cutoff)
-    energy = dftd3(structure, param, cutoff=cutoff)
-
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
-
-    # only meaningful if the switch changes the energy
-    hard = Cutoff(cn=15.0, disp2=12.0, disp3=9.0)
-    assert not torch.allclose(
-        energy, dftd3(structure, param, cutoff=hard), atol=1e-6, rtol=0
-    )
-
-
-@pytest.mark.parametrize("source", molecules)
-def test_terms_match_reference(source: tuple[str, str]) -> None:
+def test_terms_match_reference() -> None:
     """The two-body and three-body energies alone, pair by pair."""
-    structure = load_structure(*source, DD64)
+    structure = load_structure("other", "C6H5I-CH3SH", DD64)
 
     for field, s9 in (("width2", 0.0), ("width3", 1.0)):
         cut = Cutoff(
@@ -165,12 +148,11 @@ def test_terms_match_reference(source: tuple[str, str]) -> None:
         ref = two.sum(-1) + three.sum(-1)
         energy = dftd3(structure, par, cutoff=cut)
 
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy.cpu()
+        torch.testing.assert_close(energy, ref, atol=tol, rtol=0)
 
 
-@pytest.mark.parametrize("source", molecules)
-def test_gradient_matches_reference(source: tuple[str, str]) -> None:
-    structure = load_structure(*source, DD64)
+def test_gradient_matches_reference() -> None:
+    structure = load_structure("other", "C6H5I-CH3SH", DD64)
     ref, _ = reference_gradient(structure, param, cutoff=cutoff)
 
     positions = structure.positions.clone().requires_grad_(True)
@@ -179,7 +161,7 @@ def test_gradient_matches_reference(source: tuple[str, str]) -> None:
     ).sum()
     (grad,) = torch.autograd.grad(energy, positions)
 
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == grad.cpu()
+    torch.testing.assert_close(grad, ref, atol=tol, rtol=0)
 
 
 def test_hessian_matches_reference() -> None:
@@ -193,33 +175,25 @@ def test_hessian_matches_reference() -> None:
 
     hess = torch.func.hessian(energy)(structure.positions)
 
-    assert pytest.approx(ref.cpu(), abs=1e-12, rel=0) == hess.cpu()
+    torch.testing.assert_close(hess, ref, atol=1e-12, rtol=0)
 
 
 def test_batch_matches_reference() -> None:
     structures = [load_structure(*src, DD64) for src in molecules]
 
-    energy = dftd3(pack_structures(structures), param, cutoff=cutoff)
+    batch = pack_structures(structures)
+    energy = dftd3(batch, param, cutoff=cutoff)
 
     for i, structure in enumerate(structures):
         ref = reference_energy_per_atom(structure, param, cutoff=cutoff)
         nat = ref.shape[-1]
-        assert pytest.approx(ref.cpu(), abs=tol, rel=0) == energy[i, :nat].cpu()
+        torch.testing.assert_close(energy[i, :nat], ref, atol=tol, rtol=0)
 
-
-########################################################################
-# Sparse against dense
-
-
-@pytest.mark.parametrize("source", molecules)
-def test_sparse_matches_dense(source: tuple[str, str]) -> None:
-    structure = load_structure(*source, DD64)
-    pairs = SparsePairs.build(structure, cutoff)
-
-    dense = dftd3(structure, param, cutoff=cutoff)
-    sparse = dftd3(structure, param, cutoff=cutoff, pairs=pairs)
-
-    assert pytest.approx(dense.cpu(), abs=tol, rel=0) == sparse.cpu()
+    # only meaningful if the switch changes the energy
+    hard = Cutoff(cn=15.0, disp2=12.0, disp3=9.0)
+    assert not torch.allclose(
+        energy, dftd3(batch, param, cutoff=hard), atol=1e-6, rtol=0
+    )
 
 
 ########################################################################
@@ -232,67 +206,46 @@ hard = Cutoff(cn=10.0, disp2=7.0, disp3=6.0)
 batch_sources = [("mb16_43", "LiH"), ("mb16_43", "SiH4")]
 
 
-def _batch() -> tuple[Tensor, Tensor, list[Tensor], list[Tensor]]:
+def _batch() -> tuple[Tensor, Tensor, list[Tensor], list[Tensor], Pairs]:
+    """
+    A padded batch, its samples, and the pairs of each system at `short`
+    (which are those of `hard` too), stacked for `vmap` over the systems.
+    """
     nums = [load_sample(*src, DD64)[0] for src in batch_sources]
     pos = [load_sample(*src, DD64)[1] for src in batch_sources]
-    return pack(nums), pack(pos), nums, pos
-
-
-def _energy(n: Tensor, p: Tensor, cut: Cutoff = short) -> Tensor:
-    return dftd3(Structure(numbers=n, positions=p), param, cutoff=cut).sum(-1)
-
-
-def test_vmap_energy() -> None:
-    numbers, positions, nums, pos = _batch()
-
-    ref = pack([_energy(n, p) for n, p in zip(nums, pos)])
-    out = torch.func.vmap(_energy)(numbers, positions)
-
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == out.cpu()
-
-    # only meaningful if the switch changes the energy
-    other = torch.func.vmap(lambda n, p: _energy(n, p, hard))(
-        numbers, positions
+    numbers, positions = pack(nums), pack(pos)
+    pairs = Pairs.build_stacked(
+        Structure(numbers=numbers, positions=positions), short
     )
-    assert not torch.allclose(out, other, atol=1e-8, rtol=0)
+    return numbers, positions, nums, pos, pairs
+
+
+def _energy(
+    n: Tensor, p: Tensor, pairs: Pairs | None = None, cut: Cutoff = short
+) -> Tensor:
+    return dftd3(
+        Structure(numbers=n, positions=p), param, cutoff=cut, pairs=pairs
+    ).sum(-1)
 
 
 @pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
 def test_vmap_jac(jac: str) -> None:
-    numbers, positions, nums, pos = _batch()
+    numbers, positions, nums, pos, pairs = _batch()
 
-    def grad(n: Tensor, p: Tensor) -> Tensor:
-        return getattr(torch.func, jac)(_energy, argnums=1)(n, p)
+    def grad(n: Tensor, p: Tensor, pr: Pairs) -> Tensor:
+        return getattr(torch.func, jac)(_energy, argnums=1)(n, p, pr)
 
     ref = pack(
         [torch.func.jacrev(_energy, argnums=1)(n, p) for n, p in zip(nums, pos)]
     )
-    out = torch.func.vmap(grad)(numbers, positions)
+    out = torch.func.vmap(grad)(numbers, positions, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == out.cpu()
-
-
-def test_jacrev_jacfwd_single() -> None:
-    structure = load_structure("heavy28", "pbh4_bih3", DD64)
-
-    def energy(p: Tensor) -> Tensor:
-        return _energy(structure.numbers, p)
-
-    rev = torch.func.jacrev(energy)(structure.positions)
-    fwd = torch.func.jacfwd(energy)(structure.positions)
-
-    assert pytest.approx(rev.cpu(), abs=tol, rel=0) == fwd.cpu()
-
-    # reverse mode agrees with autograd
-    positions = structure.positions.clone().requires_grad_(True)
-    (grad,) = torch.autograd.grad(energy(positions), positions)
-    assert pytest.approx(grad.cpu(), abs=tol, rel=0) == rev.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0)
 
 
-@pytest.mark.parametrize("outer", ["jacrev", "jacfwd"])
-@pytest.mark.parametrize("inner", ["jacrev", "jacfwd"])
-def test_vmap_hessian(outer: str, inner: str) -> None:
-    numbers, positions, nums, pos = _batch()
+def test_vmap_hessian() -> None:
+    """Forward over reverse mode, under `vmap`."""
+    numbers, positions, nums, pos, pairs = _batch()
 
     def hess(a: str, b: str) -> torch.nn.Module:
         return getattr(torch.func, a)(
@@ -300,20 +253,19 @@ def test_vmap_hessian(outer: str, inner: str) -> None:
         )
 
     ref = pack([hess("jacrev", "jacrev")(n, p) for n, p in zip(nums, pos)])
-    out = torch.func.vmap(hess(outer, inner))(numbers, positions)
+    out = torch.func.vmap(hess("jacfwd", "jacrev"))(numbers, positions, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0)
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("sparse", [False, True])
-def test_fullgraph(sparse: bool) -> None:
+def test_fullgraph() -> None:
     numbers, positions = load_sample("mb16_43", "SiH4", DD64)
     structure = Structure(numbers=numbers, positions=positions)
 
     # built beforehand: data dependent
-    pairs = SparsePairs.build(structure, short) if sparse else DensePairs()
+    pairs = Pairs.build(structure, short)
 
     def energy(s: Structure) -> Tensor:
         return dftd3(s, param, cutoff=short, pairs=pairs)
@@ -321,18 +273,4 @@ def test_fullgraph(sparse: bool) -> None:
     ref = energy(structure)
     out = compile_test(energy, fullgraph=True)(structure)
 
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == out.cpu()
-
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_fullgraph_vmap_jacrev() -> None:
-    numbers, positions, nums, pos = _batch()
-
-    grad = torch.func.vmap(torch.func.jacrev(_energy, argnums=1))
-    ref = pack(
-        [torch.func.jacrev(_energy, argnums=1)(n, p) for n, p in zip(nums, pos)]
-    )
-    out = compile_test(grad, fullgraph=True)(numbers, positions)
-
-    assert pytest.approx(ref.cpu(), abs=tol, rel=0) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0)

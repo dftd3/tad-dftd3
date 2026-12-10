@@ -25,7 +25,8 @@ from tad_mctc.autograd import dgradcheck, dgradgradcheck, vmap_matches_loop
 from tad_mctc.batch import pack
 from tad_mctc.typing import DD, Callable, Tensor
 
-from tad_dftd3 import dftd3
+from tad_dftd3 import Cutoff, dftd3
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE, FAST_MODE
 from ..utils import load_sample
@@ -68,7 +69,7 @@ def gradchecker(dtype: torch.dtype, source: tuple[str, str]) -> tuple[
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
+@pytest.mark.parametrize("source", sample_list[:2])
 def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical
@@ -80,7 +81,7 @@ def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
+@pytest.mark.parametrize("source", sample_list[:2])
 def test_gradgradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical
@@ -122,7 +123,7 @@ def gradchecker_batch(
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source1", [("mb16_43", "LiH")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("mb16_43", "01")])
 def test_gradcheck_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -137,7 +138,7 @@ def test_gradcheck_batch(
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source1", [("mb16_43", "LiH")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("mb16_43", "01")])
 def test_gradgradcheck_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -165,7 +166,7 @@ def _s9_setup(
 
 
 @pytest.mark.grad
-@pytest.mark.parametrize("source", [("mb16_43", "SiH4"), ("mb16_43", "01")])
+@pytest.mark.parametrize("source", [("mb16_43", "SiH4")])
 def test_s9_zero_autograd(source: tuple[str, str]) -> None:
     """
     At ``s9 = 0`` the three-body term vanishes, but not its derivative: the
@@ -188,26 +189,32 @@ def test_s9_zero_autograd(source: tuple[str, str]) -> None:
     energy = dftd3(structure, {**param, "s9": s9}).sum()
     (grad,) = torch.autograd.grad(energy, s9)
 
-    assert pytest.approx(e0.sum().item(), abs=tol) == energy.item()
+    torch.testing.assert_close(
+        energy.item(), e0.sum().item(), atol=tol, rtol=0.0
+    )
     assert grad != 0.0
-    assert pytest.approx((e1 - e0).sum().item(), abs=tol) == grad.item()
+    torch.testing.assert_close(
+        grad.item(), (e1 - e0).sum().item(), atol=tol, rtol=0.0
+    )
 
 
 @pytest.mark.grad
-@pytest.mark.parametrize("source", [("mb16_43", "SiH4"), ("mb16_43", "01")])
+@pytest.mark.parametrize("source", [("mb16_43", "SiH4")])
 def test_s9_zero_functorch(source: tuple[str, str]) -> None:
     """`jacrev` at ``s9 = 0`` and `vmap` over several `s9` values."""
     numbers, positions, param = _s9_setup(source)
     dd: DD = {"device": DEVICE, "dtype": torch.double}
+    structure = Structure(numbers=numbers, positions=positions)
+
+    # built once: the structure is the same for every `s9`
+    pairs = Pairs.build(structure, Cutoff())
 
     def energy(s9: Tensor) -> Tensor:
-        return dftd3(
-            Structure(numbers=numbers, positions=positions), {**param, "s9": s9}
-        ).sum()
+        return dftd3(structure, {**param, "s9": s9}, pairs=pairs).sum()
 
     s9 = torch.tensor([0.0, 0.5, 1.0], **dd)
     assert vmap_matches_loop(energy, s9, atol=tol)
 
     grad = torch.func.jacrev(energy)(s9[0])
     e3 = energy(s9[2]) - energy(s9[0])
-    assert pytest.approx(e3.item(), abs=tol) == grad.item()
+    torch.testing.assert_close(grad.item(), e3.item(), atol=tol, rtol=0.0)

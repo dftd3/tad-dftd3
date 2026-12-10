@@ -66,6 +66,10 @@ reportAttributeAccessIssue = false
 [tool.coverage.run]
 plugins = ["covdefaults"]
 source = ["./src"]
+# Triton kernels: their bodies are compiled from the source, never run by
+# Python, so coverage cannot see them, also on a GPU (they are tested in
+# test/test_neighborlist/test_tiles.py against the term over triangles).
+omit = ["*/tad_dftd3/_tiled_kernels.py"]
 
 [tool.coverage.report]
 fail_under = 90

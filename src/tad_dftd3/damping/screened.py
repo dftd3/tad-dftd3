@@ -42,7 +42,6 @@ from .base import (
     DFTD_RADIUS_DEFAULTS,
     PairData,
     ThreeBodyDamping,
-    TripleData,
     TwoBodyDamping,
     scaled_radius,
 )
@@ -93,14 +92,9 @@ class ScreenedThreeBody(ThreeBodyDamping):
     defaults: ClassVar[tuple[tuple[str, float], ...]] = DFTD_RADIUS_DEFAULTS
     label: ClassVar[str] = "Screened rational damping of the three-body term"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
-        def pair(r2: Tensor, rdamp: Tensor) -> Tensor:
-            r = torch.sqrt(r2)
-            return (r / (r + _effective_radius(self, param, r, rdamp))) ** 3
-
-        return (
-            self.value(param, "s9")
-            * pair(triples.r2ij, triples.rdampij)
-            * pair(triples.r2ik, triples.rdampik)
-            * pair(triples.r2jk, triples.rdampjk)
-        )
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
+        r = pairs.distances
+        reff = _effective_radius(self, param, r, pairs.rdamp)
+        return ((r / (r + reff)) ** 3,)

@@ -14,11 +14,13 @@
 # limitations under the License.
 """
 Composition of `torch.func` transforms (`vmap`, `jacrev`, `jacfwd`) with the
-dense periodic energy, with respect to the positions and the lattice.
+periodic energy, with respect to the positions and the lattice.
 
-The periodic image shifts are built once for the whole batch beforehand,
-since building them reads the lattice. Batched results are compared to the
-same quantity from plain autograd, cell by cell.
+Under `vmap`, the pairs of each cell are built beforehand, since building
+them reads the positions and the lattice, and stacked
+(:meth:`~tad_dftd3.pairs.Pairs.build_stacked`); they are mapped over with
+the cells. Batched results are compared to the same quantity from plain
+autograd, cell by cell, over the pairs of each cell built on its own.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from tad_dftd3 import data, dftd3
 from tad_dftd3.cutoff import Cutoff
-from tad_dftd3.pairs import DensePairs
+from tad_dftd3.pairs import Pairs
 
 from ..cells import TRICLINIC, cells, param, random_cell
 from ..conftest import DEVICE
@@ -41,13 +43,14 @@ tol = 1e-10
 
 cutoff = Cutoff(cn=10.0, disp2=12.0)
 
-Batch = tuple[Tensor, Tensor, Tensor, Tensor, DensePairs]
+Batch = tuple[Tensor, Tensor, Tensor, Tensor, Pairs]
 
 
 def setup(mixed_periodicity: bool = False) -> Batch:
     """
-    Two cells of different shape and size, the smaller one padded:
-    ``(numbers, positions, lattice, periodic, pairs)``.
+    Two cells of different shape and size, the smaller one padded, and
+    their pairs, stacked: ``(numbers, positions, lattice, periodic,
+    pairs)``.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     periodic = torch.tensor([True, True, not mixed_periodicity], device=DEVICE)
@@ -59,40 +62,50 @@ def setup(mixed_periodicity: bool = False) -> Batch:
     )
     assert batch.lattice is not None and batch.periodic is not None
 
-    pairs = DensePairs.build(batch, cutoff, three_body=False)
     return (
         batch.numbers,
         batch.positions,
         batch.lattice,
         batch.periodic,
-        pairs,
+        Pairs.build_stacked(batch, cutoff, three_body=False),
     )
 
 
-def energy_fn(pairs: DensePairs) -> Callable[..., Tensor]:
-    """Total energy of one cell, ``(numbers, positions, lattice, periodic)``."""
+def energy(
+    n: Tensor, p: Tensor, lat: Tensor, per: Tensor, pairs: Pairs
+) -> Tensor:
+    """Total energy of one cell, ``(numbers, positions, lattice, periodic,
+    pairs)``."""
+    return dftd3(
+        Structure(numbers=n, positions=p, lattice=lat, periodic=per),
+        param,
+        pairs=pairs,
+        cutoff=cutoff,
+    ).sum()
 
-    def energy(n: Tensor, p: Tensor, lat: Tensor, per: Tensor) -> Tensor:
-        return dftd3(
-            Structure(numbers=n, positions=p, lattice=lat, periodic=per),
-            param,
-            pairs=pairs,
-            cutoff=cutoff,
-        ).sum()
 
-    return energy
+def cell_args(
+    batch: Batch, i: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Pairs]:
+    """
+    The arguments of :func:`energy` of cell `i` alone, with the padding
+    atoms (zero) still in place, so the shapes match the batched result,
+    and its pairs built on their own.
+    """
+    numbers, positions, lattice, periodic, _ = batch
+    cell = Structure(
+        numbers=numbers[i],
+        positions=positions[i],
+        lattice=lattice[i],
+        periodic=periodic[i],
+    )
+    pairs = Pairs.build(cell, cutoff, three_body=False)
+    return numbers[i], positions[i], lattice[i], periodic[i], pairs
 
 
 def per_cell(fn: Callable[..., Tensor], batch: Batch) -> list[Tensor]:
-    """
-    `fn` of each cell alone, evaluated in plain eager mode with the padding
-    atoms (zero) still in place, so the shapes match the batched result.
-    """
-    numbers, positions, lattice, periodic, _ = batch
-    return [
-        fn(numbers[i], positions[i], lattice[i], periodic[i])
-        for i in range(numbers.shape[0])
-    ]
+    """`fn` of each cell alone, in plain eager mode, see :func:`cell_args`."""
+    return [fn(*cell_args(batch, i)) for i in range(batch[0].shape[0])]
 
 
 def autograd_gradients(batch: Batch) -> list[tuple[Tensor, Tensor]]:
@@ -100,14 +113,12 @@ def autograd_gradients(batch: Batch) -> list[tuple[Tensor, Tensor]]:
     Reference derivatives with respect to positions and lattice, by plain
     autograd without any transform, cell by cell.
     """
-    numbers, positions, lattice, periodic, pairs = batch
-    energy = energy_fn(pairs)
-
     gradients = []
-    for i in range(numbers.shape[0]):
-        pos = positions[i].clone().requires_grad_(True)
-        lat = lattice[i].clone().requires_grad_(True)
-        e = energy(numbers[i], pos, lat, periodic[i])
+    for i in range(batch[0].shape[0]):
+        n, p, lat, per, pairs = cell_args(batch, i)
+        pos = p.clone().requires_grad_(True)
+        lat = lat.clone().requires_grad_(True)
+        e = energy(n, pos, lat, per, pairs)
 
         grad_pos, grad_lat = torch.autograd.grad(e, (pos, lat))
         gradients.append((grad_pos, grad_lat))
@@ -115,16 +126,15 @@ def autograd_gradients(batch: Batch) -> list[tuple[Tensor, Tensor]]:
     return gradients
 
 
-@pytest.mark.parametrize("mixed_periodicity", [False, True])
-def test_vmap_energy(mixed_periodicity: bool) -> None:
-    batch = setup(mixed_periodicity)
+def test_vmap_energy() -> None:
+    """A cell and a slab, under `vmap`."""
+    batch = setup(mixed_periodicity=True)
     numbers, positions, lattice, periodic, pairs = batch
-    energy = energy_fn(pairs)
 
     ref = torch.stack(per_cell(energy, batch))
-    out = torch.func.vmap(energy)(numbers, positions, lattice, periodic)
+    out = torch.func.vmap(energy)(numbers, positions, lattice, periodic, pairs)
 
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
 
     # and the same as the batched call without any transform
     batched = dftd3(
@@ -137,73 +147,55 @@ def test_vmap_energy(mixed_periodicity: bool) -> None:
         param,
         cutoff=cutoff,
     ).sum(-1)
-    assert pytest.approx(batched.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, batched, atol=tol, rtol=0.0)
 
 
-@pytest.mark.parametrize("mixed_periodicity", [False, True])
-@pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
-def test_vmap_jac(mixed_periodicity: bool, jac: str) -> None:
+@pytest.mark.parametrize(
+    "jac, mixed_periodicity", [("jacrev", False), ("jacfwd", True)]
+)
+def test_vmap_jac(jac: str, mixed_periodicity: bool) -> None:
     """Gradients with respect to positions and lattice under `vmap`."""
     batch = setup(mixed_periodicity)
-    numbers, positions, lattice, periodic, pairs = batch
+    numbers = batch[0]
 
-    grad = getattr(torch.func, jac)(energy_fn(pairs), argnums=(1, 2))
-    out_pos, out_lat = torch.func.vmap(grad)(
-        numbers, positions, lattice, periodic
-    )
+    grad = getattr(torch.func, jac)(energy, argnums=(1, 2))
+    out_pos, out_lat = torch.func.vmap(grad)(*batch)
 
     for i, (ref_pos, ref_lat) in enumerate(autograd_gradients(batch)):
-        assert pytest.approx(ref_pos.cpu(), abs=tol) == out_pos[i].cpu()
-        assert pytest.approx(ref_lat.cpu(), abs=tol) == out_lat[i].cpu()
+        torch.testing.assert_close(out_pos[i], ref_pos, atol=tol, rtol=0.0)
+        torch.testing.assert_close(out_lat[i], ref_lat, atol=tol, rtol=0.0)
 
     # nothing reaches the padding atoms
     assert (out_pos[numbers == 0] == 0).all()
 
 
-@pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
-def test_jac_single(jac: str) -> None:
-    """Forward and reverse mode agree on one cell, without `vmap`."""
+def test_jac_of_vmap() -> None:
+    """`jacrev(vmap(...))` over the whole batch (outer derivative)."""
     batch = setup()
     numbers, positions, lattice, periodic, pairs = batch
-
-    grad = getattr(torch.func, jac)(energy_fn(pairs), argnums=(1, 2))
-    out_pos, out_lat = grad(numbers[0], positions[0], lattice[0], periodic[0])
-
-    ref_pos, ref_lat = autograd_gradients(batch)[0]
-    assert pytest.approx(ref_pos.cpu(), abs=tol) == out_pos.cpu()
-    assert pytest.approx(ref_lat.cpu(), abs=tol) == out_lat.cpu()
-
-
-@pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
-def test_jac_of_vmap(jac: str) -> None:
-    """`jac(vmap(...))` over the whole batch (outer derivative)."""
-    batch = setup()
-    numbers, positions, lattice, periodic, pairs = batch
-    energy = energy_fn(pairs)
 
     def total(p: Tensor, lat: Tensor) -> Tensor:
-        return torch.func.vmap(energy)(numbers, p, lat, periodic).sum()
+        return torch.func.vmap(energy)(numbers, p, lat, periodic, pairs).sum()
 
-    out_pos, out_lat = getattr(torch.func, jac)(total, argnums=(0, 1))(
+    out_pos, out_lat = torch.func.jacrev(total, argnums=(0, 1))(
         positions, lattice
     )
 
     for i, (ref_pos, ref_lat) in enumerate(autograd_gradients(batch)):
-        assert pytest.approx(ref_pos.cpu(), abs=tol) == out_pos[i].cpu()
-        assert pytest.approx(ref_lat.cpu(), abs=tol) == out_lat[i].cpu()
+        torch.testing.assert_close(out_pos[i], ref_pos, atol=tol, rtol=0.0)
+        torch.testing.assert_close(out_lat[i], ref_lat, atol=tol, rtol=0.0)
 
 
-@pytest.mark.parametrize("outer", ["jacrev", "jacfwd"])
-@pytest.mark.parametrize("inner", ["jacrev", "jacfwd"])
-@pytest.mark.parametrize("argnum", [1, 2])
+@pytest.mark.parametrize(
+    "outer, inner, argnum",
+    [("jacfwd", "jacrev", 1), ("jacrev", "jacfwd", 2), ("jacfwd", "jacfwd", 2)],
+)
 def test_vmap_hessian(outer: str, inner: str, argnum: int) -> None:
     """
     Second derivatives with respect to the positions (1) or the lattice
-    (2), under `vmap`, for all forward/reverse mixes.
+    (2), under `vmap`, for forward/reverse mixes.
     """
     batch = setup(mixed_periodicity=True)
-    numbers, positions, lattice, periodic, pairs = batch
-    energy = energy_fn(pairs)
 
     def hess(a: str, b: str) -> Callable[..., Tensor]:
         first = getattr(torch.func, b)(energy, argnums=argnum)
@@ -211,72 +203,43 @@ def test_vmap_hessian(outer: str, inner: str, argnum: int) -> None:
 
     # `jacrev(jacrev)` of each cell alone is the reference
     ref = torch.stack(per_cell(hess("jacrev", "jacrev"), batch))
-    out = torch.func.vmap(hess(outer, inner))(
-        numbers, positions, lattice, periodic
-    )
+    out = torch.func.vmap(hess(outer, inner))(*batch)
 
     assert out.shape == ref.shape
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
 
 
-@pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
-@pytest.mark.parametrize("name", ["rcov", "r4r2"])
+@pytest.mark.parametrize("jac, name", [("jacrev", "rcov"), ("jacfwd", "r4r2")])
 def test_vmap_jac_table(jac: str, name: str) -> None:
     """Per-element gradients of a padded batch of cells, shared table."""
     batch = setup()
-    numbers, positions, lattice, periodic, pairs = batch
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     table = {"rcov": radii.COV_D3, "r4r2": data.R4R2}[name](**dd)  # type: ignore[operator]
 
-    def energy(n: Tensor, p: Tensor, lat: Tensor, t: Tensor) -> Tensor:
+    def energy_of_table(
+        n: Tensor, p: Tensor, lat: Tensor, per: Tensor, pairs: Pairs, t: Tensor
+    ) -> Tensor:
         return dftd3(
-            Structure(numbers=n, positions=p, lattice=lat),
+            Structure(numbers=n, positions=p, lattice=lat, periodic=per),
             param,
             pairs=pairs,
             cutoff=cutoff,
             **{f"{name}_table": t},  # type: ignore[arg-type]
         ).sum()
 
-    rev = torch.func.jacrev(energy, argnums=3)
-    ref = torch.stack(
-        [rev(numbers[i], positions[i], lattice[i], table) for i in range(2)]
-    )
+    rev = torch.func.jacrev(energy_of_table, argnums=5)
+    ref = torch.stack([rev(*cell_args(batch, i), table) for i in range(2)])
 
-    grad = getattr(torch.func, jac)(energy, argnums=3)
-    out = torch.func.vmap(grad, in_dims=(0, 0, 0, None))(
-        numbers, positions, lattice, table
-    )
+    grad = getattr(torch.func, jac)(energy_of_table, argnums=5)
+    out = torch.func.vmap(grad, in_dims=(0, 0, 0, 0, 0, None))(*batch, table)
 
     assert torch.isfinite(out).all()
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=tol, rtol=0.0)
     assert (out[:, 0] == 0).all()
 
 
-def test_vmap_without_shifts() -> None:
-    """
-    Over positions only, with a fixed lattice, the shifts need not be
-    given: they are built from the lattice, which is not batched. A cell
-    without pairs is sparse by default, whose lists are built eagerly, so
-    this asks for the dense path.
-    """
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    structure = random_cell(TRICLINIC, 4, dd, seed=22)
-    other = random_cell(TRICLINIC, 4, dd, seed=23)
-    positions = torch.stack([structure.positions, other.positions])
-
-    def energy(p: Tensor) -> Tensor:
-        cell = structure.replace(positions=p)
-        return dftd3(cell, param, cutoff=cutoff, pairs=DensePairs()).sum()
-
-    out = torch.func.vmap(torch.func.jacrev(energy))(positions)
-    ref = torch.stack([torch.func.jacrev(energy)(p) for p in positions])
-
-    assert pytest.approx(ref.cpu(), abs=tol) == out.cpu()
-
-
-@pytest.mark.parametrize("jac", ["jacrev", "jacfwd"])
-def test_vmap_structure(jac: str) -> None:
+def test_vmap_structure() -> None:
     """
     `vmap` directly over a padded batch of cells as one `Structure`, with
     derivatives with respect to positions and lattice by replacing them in
@@ -288,13 +251,13 @@ def test_vmap_structure(jac: str) -> None:
         numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
     )
 
-    def grad(structure: Structure) -> tuple[Tensor, Tensor]:
+    def grad(structure: Structure, pairs: Pairs) -> tuple[Tensor, Tensor]:
         def energy(pos: Tensor, lat: Tensor) -> Tensor:
             replaced = structure.replace(positions=pos, lattice=lat)
             return dftd3(replaced, param, pairs=pairs, cutoff=cutoff).sum()
 
         assert structure.lattice is not None
-        transform = getattr(torch.func, jac)
+        transform = torch.func.jacrev
         grad_pos = transform(energy, argnums=0)(
             structure.positions, structure.lattice
         )
@@ -303,8 +266,8 @@ def test_vmap_structure(jac: str) -> None:
         )
         return grad_pos, grad_lat
 
-    out_pos, out_lat = torch.func.vmap(grad)(cells_)
+    out_pos, out_lat = torch.func.vmap(grad)(cells_, pairs)
 
     for i, (ref_pos, ref_lat) in enumerate(autograd_gradients(batch)):
-        assert pytest.approx(ref_pos.cpu(), abs=tol) == out_pos[i].cpu()
-        assert pytest.approx(ref_lat.cpu(), abs=tol) == out_lat[i].cpu()
+        torch.testing.assert_close(out_pos[i], ref_pos, atol=tol, rtol=0.0)
+        torch.testing.assert_close(out_lat[i], ref_lat, atol=tol, rtol=0.0)

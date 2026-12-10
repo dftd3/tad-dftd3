@@ -34,8 +34,9 @@ DAMPING_VARIANTS: tuple[str, ...] = ("bj", "zero", "bjm", "zerom", "op", "cso")
 data base (see :func:`tad_dftd3.param.get_functional_params`)."""
 
 _EPILOG = """\
-The native CPU neighbour search of tad-mctc compiles with extra flags from
-the TAD_MCTC_NATIVE_CFLAGS environment variable, e.g.
+The native CPU extension of tad-mctc (neighbour search and the three-body
+term) compiles with extra flags from the TAD_MCTC_NATIVE_CFLAGS
+environment variable, e.g.
 TAD_MCTC_NATIVE_CFLAGS=-mavx2 tad_dftd3 --func pbe0 structure.xyz. A build
 with them runs only on CPUs that support them. The "Native extension"
 section of the output lists the flags of the build in use.
@@ -102,28 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--neighbor",
-        dest="neighbor",
-        choices=("dense", "sparse"),
-        default="sparse",
-        help=(
-            "How the pairs of every term are enumerated: 'dense' evaluates "
-            "all atom pairs (and triples), masked at each term's cutoff, "
-            "for a cell with every periodic image; 'sparse' builds a padded "
-            "neighbour list per term first, in one shared search, and the "
-            "triples of the three-body term from its list. Defaults to "
-            "'sparse'."
-        ),
-    )
-    parser.add_argument(
         "--nlist-only",
         dest="nlist_only",
         action="store_true",
         help=(
-            "Only build the neighbour lists (and the triples of the "
-            "three-body term) and print a summary of the lists, "
-            "skipping the energy. Incompatible with '--neighbor dense', "
-            "which builds no list."
+            "Only build the neighbour lists of the coordination number and "
+            "the two-body term (without the tiles of the three-body term) "
+            "and print a summary of them, skipping the energy."
         ),
     )
     parser.add_argument(
@@ -134,8 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "How the backward pass of '--grad' gets the intermediates: "
             "'graph' keeps those of every pair and triple (memory "
-            "O(n_pairs)); 'recompute' checkpoints them in chunks, over a "
-            "neighbour list and the triples of a cell (memory O(chunk)). "
+            "O(n_pairs)); 'recompute' checkpoints them in chunks of pairs "
+            "and triples (memory O(chunk)). "
             "Defaults to 'graph'."
         ),
     )
@@ -146,21 +132,21 @@ def build_parser() -> argparse.ArgumentParser:
             "Compile every step with torch.compile(fullgraph=True), in a "
             "first, timed warm-up run (seconds, once per structure size), "
             "and report the compiled run. Pays off for large systems. "
-            "Incompatible with '--mode recompute', "
-            "and, for a periodic cell with a three-body term, with "
-            "'--neighbor dense'."
+            "Incompatible with '--mode recompute'."
         ),
     )
     parser.add_argument(
         "--max-triples",
         dest="max_triples",
         type=_positive_int,
-        default=2_000_000,
+        default=None,
         metavar="N",
         help=(
-            "Upper bound on the triples of the three-body term held in "
-            "memory at once, for a cell or over a neighbour list. Defaults "
-            "to 2000000."
+            "The triples of the three-body term evaluated at once where "
+            "it runs in PyTorch (not in the Triton kernels or the native "
+            "sum). Defaults to "
+            f"{defaults.MAX_TRIPLES_CPU} on the CPU and "
+            f"{defaults.MAX_TRIPLES_GPU} on a GPU."
         ),
     )
     for term, name, default in (

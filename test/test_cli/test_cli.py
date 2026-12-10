@@ -38,6 +38,8 @@ from tad_mctc.typing import Tensor
 import tad_dftd3 as d3
 from tad_dftd3.cli import main
 
+from ..utils import requires_triton
+
 _AA_PER_BOHR = 0.529177210903
 
 _WATER = """3
@@ -68,8 +70,8 @@ def _molecule(tmp_path: Path) -> Path:
 
 
 _CELL_DISP3 = 15.0
-"""Three-body cutoff of the runs on a cell: at the default, the dense
-three-body term of a cell takes minutes."""
+"""Three-body cutoff of the runs on a cell, below the default to keep the
+number of triangles small."""
 
 
 def _cell(tmp_path: Path) -> Path:
@@ -102,7 +104,7 @@ def _values(out: str, label: str) -> list[float]:
 
 
 def _reference(
-    path: Path, atm: bool, sparse: bool, cutoff: d3.Cutoff = d3.Cutoff()
+    path: Path, atm: bool, cutoff: d3.Cutoff = d3.Cutoff()
 ) -> tuple[Tensor, Tensor]:
     """Energy per frame and gradient of `dftd3` on the structure in
     `path`, with the PBE0 parameters of the run."""
@@ -111,23 +113,16 @@ def _reference(
     structure = structure.replace(positions=positions)
     param = d3.DampingParam.from_functional("pbe0", atm=atm, dtype=torch.double)
 
-    pairs = (
-        d3.pairs.SparsePairs.build(structure, cutoff, three_body=atm)
-        if sparse
-        else d3.pairs.DensePairs()
-    )
+    pairs = d3.pairs.Pairs.build(structure, cutoff, three_body=atm)
     energy = d3.dftd3(structure, param, pairs=pairs, cutoff=cutoff).sum(-1)
     (gradient,) = torch.autograd.grad(energy.sum(), positions)
     return torch.atleast_1d(energy.detach()), gradient
 
 
-@pytest.mark.parametrize("neighbor", ["dense", "sparse"])
-@pytest.mark.parametrize("atm", [True, False])
-@pytest.mark.parametrize("system", ["molecule", "cell"])
+@pytest.mark.parametrize("system, atm", [("molecule", False), ("cell", True)])
 def test_energy_and_gradient_match_the_library(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    neighbor: str,
     atm: bool,
     system: str,
 ) -> None:
@@ -137,7 +132,7 @@ def test_energy_and_gradient_match_the_library(
         path = _molecule(tmp_path)
     else:
         path, cutoff = _cell(tmp_path), d3.Cutoff(disp3=_CELL_DISP3)
-    argv = ["--func", "pbe0", "--grad", "--neighbor", neighbor, str(path)]
+    argv = ["--func", "pbe0", "--grad", str(path)]
     argv += ["--cutoff-disp3", str(cutoff.disp3)]
     if not atm:
         argv.insert(0, "--no-atm")
@@ -145,13 +140,16 @@ def test_energy_and_gradient_match_the_library(
     assert main(argv) == 0
     out = capsys.readouterr().out
 
-    sparse = neighbor == "sparse"
-    energy, gradient = _reference(path, atm, sparse, cutoff)
-    assert _values(out, "total") == pytest.approx(energy.tolist(), abs=1e-11)
+    energy, gradient = _reference(path, atm, cutoff)
+    torch.testing.assert_close(
+        _values(out, "total"), energy.tolist(), atol=1e-11, rtol=0.0
+    )
     assert ("three-body" in out.split("Results")[-1]) == atm
 
     norm = float(torch.linalg.vector_norm(gradient))
-    assert _values(out, "norm") == pytest.approx([norm], abs=1e-11)
+    torch.testing.assert_close(
+        _values(out, "norm"), [norm], atol=1e-11, rtol=0.0
+    )
 
 
 def test_two_and_three_body_add_up_to_the_total(
@@ -162,7 +160,9 @@ def test_two_and_three_body_add_up_to_the_total(
     out = capsys.readouterr().out
 
     (e2,), (e3,) = _values(out, "two-body"), _values(out, "three-body")
-    assert e2 + e3 == pytest.approx(_values(out, "total")[0], abs=1e-11)
+    torch.testing.assert_close(
+        e2 + e3, _values(out, "total")[0], atol=1e-11, rtol=0.0
+    )
     assert e3 != 0.0
 
 
@@ -179,11 +179,14 @@ def test_recompute_mode_gives_the_same_gradient(
     assert main([*argv, "--mode", "recompute", "--max-triples", "5000"]) == 0
     recompute = capsys.readouterr().out
 
-    assert _values(recompute, "total") == pytest.approx(
-        _values(graph, "total"), abs=1e-12
+    torch.testing.assert_close(
+        _values(recompute, "total"),
+        _values(graph, "total"),
+        atol=1e-12,
+        rtol=0.0,
     )
-    assert _values(recompute, "norm") == pytest.approx(
-        _values(graph, "norm"), abs=1e-12
+    torch.testing.assert_close(
+        _values(recompute, "norm"), _values(graph, "norm"), atol=1e-12, rtol=0.0
     )
 
 
@@ -198,9 +201,11 @@ def test_multi_frame_file_reports_every_frame(
     assert main(["--func", "pbe0", "--grad", str(path)]) == 0
     out = capsys.readouterr().out
 
-    energy, _ = _reference(path, atm=True, sparse=True)
+    energy, _ = _reference(path, atm=True)
     assert "frames    2" in out
-    assert _values(out, "total") == pytest.approx(energy.tolist(), abs=1e-11)
+    torch.testing.assert_close(
+        _values(out, "total"), energy.tolist(), atol=1e-11, rtol=0.0
+    )
     assert len(_values(out, "norm")) == 2
     assert "frame" in out.split("max atom")[-1]
 
@@ -220,10 +225,12 @@ def test_cutoffs_and_widths_are_passed_on(
     cutoff = d3.Cutoff(cn=20.0, disp2=30.0, disp3=15.0, width2=4.0, width3=2.0)
     structure = read_structure(path, dtype=torch.double)
     param = d3.DampingParam.from_functional("pbe0", dtype=torch.double)
-    pairs = d3.pairs.SparsePairs.build(structure, cutoff)
+    pairs = d3.pairs.Pairs.build(structure, cutoff)
     energy = d3.dftd3(structure, param, cutoff=cutoff, pairs=pairs).sum()
 
-    assert _values(out, "total") == pytest.approx([float(energy)], abs=1e-11)
+    torch.testing.assert_close(
+        _values(out, "total"), [float(energy)], atol=1e-11, rtol=0.0
+    )
     lists = out.split("Neighbour lists")[-1]
     for term, value in (("cn", "20.0000"), ("disp2", "30.0000")):
         assert f"{term:<6}  {value:>8}" in lists
@@ -245,22 +252,19 @@ def test_damping_variant_is_chosen(
     energy = d3.dftd3(structure, param).sum()
 
     assert "ZeroTwoBody" in out
-    assert _values(out, "total") == pytest.approx([float(energy)], abs=1e-11)
+    torch.testing.assert_close(
+        _values(out, "total"), [float(energy)], atol=1e-11, rtol=0.0
+    )
 
 
-@pytest.mark.parametrize("neighbor", ["dense", "sparse"])
-@pytest.mark.parametrize("system", ["molecule", "cell"])
 def test_every_step_is_timed(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    neighbor: str,
-    system: str,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The coordination number, the weights, the C6 coefficients, each
     term and the backward pass are separate rows of the timing table, as
-    is the build of the neighbour lists or of a cell's image shifts."""
-    path = _molecule(tmp_path) if system == "molecule" else _cell(tmp_path)
-    argv = ["--timing", "--grad", "--neighbor", neighbor, "--func", "pbe0"]
+    are the steps of the build of the neighbour lists and the tiles."""
+    path = _cell(tmp_path)
+    argv = ["--timing", "--grad", "--func", "pbe0"]
     argv += ["--cutoff-disp3", str(_CELL_DISP3)]
 
     assert main([*argv, str(path)]) == 0
@@ -269,60 +273,36 @@ def test_every_step_is_timed(
     steps = [
         "read structure",
         "load reference",
-        f"coordination number ({neighbor})",
+        "coordination number",
         "reference weights",
         "atomic C6",
-        f"two-body ({neighbor})",
-        f"three-body ({neighbor})",
+        "two-body",
+        "three-body",
         "gradient (backward)",
+        "native extension",
+        "nlist: pair filter",
+        "tiles",
     ]
-    if neighbor == "sparse":
-        steps += ["native extension", "nlist: pair filter"]
-    else:
-        steps += ["C6 matrix"]
-    if neighbor == "dense" and system == "cell":
-        steps += [f"periodic shifts ({t})" for t in ("cn", "disp2", "disp3")]
 
     for step in steps:
         assert step in table
-    assert ("C6 matrix" in table) == (neighbor == "dense")
-    assert ("nlist:" in table) == (neighbor == "sparse")
 
 
-@pytest.mark.parametrize("atm", [True, False])
 def test_nlist_only_builds_one_list_per_term(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], atm: bool
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Without the three-body term, there is no list for it."""
+    """The search alone: one list per pair term, and no tiles of the
+    three-body term."""
     argv = ["--func", "pbe0", "--nlist-only", str(_cell(tmp_path))]
     argv += ["--cutoff-disp3", str(_CELL_DISP3)]
-    if not atm:
-        argv.insert(0, "--no-atm")
 
     assert main(argv) == 0
     out = capsys.readouterr().out
 
     lists = out.split("Neighbour lists")[-1]
     assert "cn " in lists and "disp2 " in lists
-    assert ("disp3 " in lists) == atm
+    assert "disp3 " not in lists
     assert "Results" not in out
-
-
-def test_dense_run_does_not_load_the_native_extension(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The dense path builds no neighbour list, so it neither loads the
-    extension nor reports it, nor prints lists."""
-    path = tmp_path / "water.xyz"
-    path.write_text(_WATER)
-
-    argv = ["--timing", "--neighbor", "dense", "--func", "pbe0", str(path)]
-    assert main(argv) == 0
-    out = capsys.readouterr().out
-
-    assert "native extension" not in out
-    assert "Native extension" not in out
-    assert "Neighbour lists" not in out
 
 
 def test_coldfusion_check_is_a_timed_step(
@@ -365,10 +345,6 @@ def test_omp_setting_is_restored_after_the_run(tmp_path: Path) -> None:
             ["--func", "pbe0", "--compile", "--mode", "recompute"],
             "cannot be combined with --compile",
         ),
-        (
-            ["--func", "pbe0", "--nlist-only", "--neighbor", "dense"],
-            "cannot be combined",
-        ),
         ([], "--func"),
     ],
     ids=[
@@ -379,7 +355,6 @@ def test_omp_setting_is_restored_after_the_run(tmp_path: Path) -> None:
         "max-triples",
         "nlist-grad",
         "compile-recompute",
-        "nlist-dense",
         "no-func",
     ],
 )
@@ -399,17 +374,6 @@ def test_bad_arguments_are_usage_errors(
 
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
-
-
-def test_compile_dense_periodic_three_body_is_an_error(
-    tmp_path: Path,
-) -> None:
-    """The dense periodic ATM term does not trace, so it is rejected up
-    front rather than crashing inside `torch.compile`."""
-    path = _cell(tmp_path)
-
-    with pytest.raises(SystemExit, match="cannot trace the three-body"):
-        main(["--func", "pbe0", "--compile", "--neighbor", "dense", str(path)])
 
 
 def test_cuda_without_a_cuda_device_is_an_error(
@@ -449,7 +413,7 @@ def test_cuda_run_moves_the_structure_to_the_device(
     monkeypatch.setattr(Structure, "to", record_move)
     monkeypatch.setattr(d3.DampingParam, "from_functional", record_load)
 
-    argv = ["--timing", "--cuda", "--neighbor", "dense", "--func", "pbe0"]
+    argv = ["--timing", "--cuda", "--func", "pbe0"]
     assert main([*argv, str(path)]) == 0
 
     assert moved_to == [torch.device("cuda")]
@@ -476,20 +440,54 @@ def test_compiled_run_matches_the_library(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`--compile` traces every step as one graph each, the three-body term
-    over triples enumerated beforehand, and gives the energy and gradient
-    of `dftd3`. Compiling is a timed step of its own, before the steps."""
-    path = _molecule(tmp_path)
+    over tiles built beforehand, and gives the energy and gradient of
+    `dftd3`, also for a cell. Compiling is a timed step of its own, before
+    the steps."""
+    path, cutoff = _cell(tmp_path), d3.Cutoff(disp3=_CELL_DISP3)
     argv = ["--func", "pbe0", "--compile", "--grad", "--timing", str(path)]
+    argv += ["--cutoff-disp3", str(cutoff.disp3)]
 
     assert main(argv) == 0
     out = capsys.readouterr().out
 
-    energy, gradient = _reference(path, atm=True, sparse=True)
-    assert _values(out, "total") == pytest.approx(energy.tolist(), abs=1e-11)
+    energy, gradient = _reference(path, atm=True, cutoff=cutoff)
+    torch.testing.assert_close(
+        _values(out, "total"), energy.tolist(), atol=1e-11, rtol=0.0
+    )
     norm = float(torch.linalg.vector_norm(gradient))
-    assert _values(out, "norm") == pytest.approx([norm], abs=1e-11)
+    torch.testing.assert_close(
+        _values(out, "norm"), [norm], atol=1e-11, rtol=0.0
+    )
 
     table = out.split("Timing")[-1]
-    assert table.index("triples") < table.index("compile (warm-up)")
-    assert table.index("compile (warm-up)") < table.index("two-body (sparse)")
-    assert "disp3" in out.split("Neighbour lists")[-1]
+    assert table.index("tiles") < table.index("compile (warm-up)")
+    assert table.index("compile (warm-up)") < table.index("two-body")
+
+
+@pytest.mark.parametrize(
+    "compile_",
+    [False, pytest.param(True, marks=requires_compile)],
+    ids=["eager", "compile"],
+)
+@pytest.mark.cuda
+@requires_triton
+def test_kernels_match_the_library(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], compile_: bool
+) -> None:
+    """On a GPU, eagerly and compiled, the printed energy and gradient norm
+    from the kernels of the three-body term are those of `dftd3` on a
+    CPU."""
+    path, cutoff = _cell(tmp_path), d3.Cutoff(disp3=_CELL_DISP3)
+    argv = ["--func", "pbe0", "--grad", "--cuda", str(path)]
+    argv += ["--compile"] if compile_ else []
+    assert main([*argv, "--cutoff-disp3", str(cutoff.disp3)]) == 0
+    out = capsys.readouterr().out
+
+    energy, gradient = _reference(path, True, cutoff)
+    torch.testing.assert_close(
+        _values(out, "total"), energy.tolist(), atol=1e-11, rtol=0.0
+    )
+    norm = float(torch.linalg.vector_norm(gradient))
+    torch.testing.assert_close(
+        _values(out, "norm"), [norm], atol=1e-11, rtol=0.0
+    )

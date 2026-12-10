@@ -19,7 +19,6 @@ Damping schemes
 Available damping schemes for two- and three-body dispersion terms.
 """
 
-from .atm import *
 from .base import *
 from .cso import *
 from .koide import *

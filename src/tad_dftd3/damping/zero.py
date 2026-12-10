@@ -71,7 +71,6 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-import torch
 from tad_mctc.typing import Tensor
 
 from .. import defaults
@@ -79,14 +78,13 @@ from .base import (
     DFTD_RADIUS_DEFAULTS,
     PairData,
     ThreeBodyDamping,
-    TripleData,
     TwoBodyDamping,
     scaled_radius,
 )
 from .param import DampingParam
 
 __all__ = [
-    "averaged_zero_damping",
+    "AveragedZeroThreeBody",
     "zero_like",
     "ZeroProductThreeBody",
     "ZeroThreeBodyD3",
@@ -131,22 +129,30 @@ class ZeroTwoBody(TwoBodyDamping):
         return zero_like(self, pairs, param, t6, t8)
 
 
-def averaged_zero_damping(
-    r0: Tensor, r: Tensor, s9: Tensor | float, exponent: Tensor | float
-) -> Tensor:
+class AveragedZeroThreeBody(ThreeBodyDamping):
     """
     Zero damping of triples on the averages over their pairs,
     ``s9 / (1 + 6 (r0 / r)**exponent)``, with `r0` and `r` the products of
-    the radii and of the distances of the three pairs.
+    the radii and of the distances of the three pairs: the product of the
+    one factor ``(r0 / r)**exponent`` of each pair, of :meth:`factors`.
 
     The ATM damping of both s-dftd3 and dftd4, which differ only in the
     radii and in how `alp` gives the exponent, see :class:`ZeroThreeBodyD3`
     and :class:`ZeroThreeBodyD4`.
     """
-    return s9 / (1.0 + 6.0 * (r0 / r) ** exponent)
+
+    coefficient: ClassVar[float] = 6.0
+    """The coefficient of the product, the 6 of ``1 + 6 (r0 / r)**exponent``;
+    tad-mctc's native sum reads it."""
+
+    def __call__(
+        self, products: tuple[Tensor, ...], param: DampingParam
+    ) -> Tensor:
+        (product,) = products
+        return self.value(param, "s9") / (1.0 + self.coefficient * product)
 
 
-class ZeroThreeBodyD3(ThreeBodyDamping):
+class ZeroThreeBodyD3(AveragedZeroThreeBody):
     """
     Zero damping of the three-body term of D3, as s-dftd3, the default: the
     averaged zero damping on the van-der-Waals radii scaled by `rs9`, with
@@ -160,42 +166,33 @@ class ZeroThreeBodyD3(ThreeBodyDamping):
     )
     label: ClassVar[str] = "Zero damping of the three-body term (D3)"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
-        rs9 = self.value(param, "rs9")
-        r0 = (
-            (rs9 * triples.rvdwij)
-            * (rs9 * triples.rvdwik)
-            * (rs9 * triples.rvdwjk)
-        )
-        alp = self.value(param, "alp")
-        return averaged_zero_damping(
-            r0, triples.r, self.value(param, "s9"), (alp + 2.0) / 3.0
-        )
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
+        r0 = self.value(param, "rs9") * pairs.rvdw
+        exponent = (self.value(param, "alp") + 2.0) / 3.0
+        return ((r0 / pairs.distances) ** exponent,)
 
 
-class ZeroThreeBodyD4(ThreeBodyDamping):
+class ZeroThreeBodyD4(AveragedZeroThreeBody):
     """
     Zero damping of the three-body term of D4, as dftd4 and dftd's
     ``zero_avg``: the averaged zero damping on the damping radii of the model
     scaled to ``a1 * rdamp + a2``, with the exponent ``alp / 3``. The suffix
     names the convention, not the model: in tad-dftd3 it runs on the C6 of
-    D3 (whose damping radius ``sqrt(3 r4r2_i r4r2_j)`` is the one of D4). Needs `s9` and `alp` (16 in dftd4); `a1` and `a2`
-    default to 1 and 0.
+    D3 (whose damping radius ``sqrt(3 r4r2_i r4r2_j)`` is the one of D4).
+    Needs `s9` and `alp` (16 in dftd4); `a1` and `a2` default to 1 and 0.
     """
 
     defaults: ClassVar[tuple[tuple[str, float], ...]] = DFTD_RADIUS_DEFAULTS
     label: ClassVar[str] = "Zero damping of the three-body term (D4)"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
-        rpoly = (
-            scaled_radius(self, param, triples.rdampij)
-            * scaled_radius(self, param, triples.rdampik)
-            * scaled_radius(self, param, triples.rdampjk)
-        )
-        alp = self.value(param, "alp")
-        return averaged_zero_damping(
-            rpoly, triples.r, self.value(param, "s9"), alp / 3.0
-        )
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
+        rpoly = scaled_radius(self, param, pairs.rdamp)
+        exponent = self.value(param, "alp") / 3.0
+        return ((rpoly / pairs.distances) ** exponent,)
 
 
 class ZeroProductThreeBody(ThreeBodyDamping):
@@ -208,17 +205,10 @@ class ZeroProductThreeBody(ThreeBodyDamping):
     defaults: ClassVar[tuple[tuple[str, float], ...]] = DFTD_RADIUS_DEFAULTS
     label: ClassVar[str] = "Product zero damping of the three-body term"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
         rs9, alp = self.value(param, "rs9"), self.value(param, "alp")
-
-        def pair(r2: Tensor, rdamp: Tensor) -> Tensor:
-            rpoly = scaled_radius(self, param, rdamp)
-            t = (rs9 * rpoly / torch.sqrt(r2)) ** alp
-            return 1.0 / (1.0 + 6.0 * t)
-
-        return (
-            self.value(param, "s9")
-            * pair(triples.r2ij, triples.rdampij)
-            * pair(triples.r2ik, triples.rdampik)
-            * pair(triples.r2jk, triples.rdampjk)
-        )
+        rpoly = scaled_radius(self, param, pairs.rdamp)
+        t = (rs9 * rpoly / pairs.distances) ** alp
+        return (1.0 / (1.0 + 6.0 * t),)

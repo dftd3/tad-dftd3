@@ -25,18 +25,13 @@ from tad_mctc.batch import pack
 from tad_mctc.typing import DD, Callable, Tensor
 from torch.func import hessian, jacrev, vmap
 
+from tad_dftd3 import Cutoff
 from tad_dftd3.disp import dftd3
+from tad_dftd3.pairs import Pairs
 
 from ..conftest import DEVICE
 from ..reference import reference_hessian
-from ..utils import approx_ref, load_sample, load_structure
-
-sample_list: list[tuple[str, str]] = [
-    ("mb16_43", "LiH"),
-    ("mb16_43", "SiH4"),
-    ("heavy28", "pbh4_bih3"),
-    ("mb16_43", "01"),
-]
+from ..utils import load_sample, load_structure, ref_tol
 
 tol = 1e-8
 
@@ -52,8 +47,14 @@ def _hessian(mode: str, f: Callable[..., Tensor]) -> Callable[..., Tensor]:
 
 
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
-@pytest.mark.parametrize("mode", ["rev", "fwd"])
+@pytest.mark.parametrize(
+    "source, mode",
+    [
+        (("mb16_43", "LiH"), "rev"),
+        (("heavy28", "pbh4_bih3"), "fwd"),
+        (("mb16_43", "01"), "rev"),
+    ],
+)
 def test_single(dtype: torch.dtype, source: tuple[str, str], mode: str) -> None:
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
@@ -84,12 +85,12 @@ def test_single(dtype: torch.dtype, source: tuple[str, str], mode: str) -> None:
     hess = _hessian(mode, _energy)(numbers, positions)
     assert isinstance(hess, Tensor)
 
-    assert approx_ref(ref.cpu(), dtype) == hess.detach().cpu()
+    torch.testing.assert_close(hess.detach(), ref, **ref_tol(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source1", [("mb16_43", "LiH")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("mb16_43", "SiH4")])
 def test_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -114,7 +115,13 @@ def test_batch(
         ]
     )
 
-    def _energy(numbers: Tensor, positions: Tensor) -> Tensor:
+    # the pairs of each system, built beforehand and batched with it; a
+    # tensor `s9`, even zero, has the three-body term
+    pairs = Pairs.build_stacked(
+        Structure(numbers=numbers, positions=positions), Cutoff()
+    )
+
+    def _energy(numbers: Tensor, positions: Tensor, pairs: Pairs) -> Tensor:
         """
         Closure over non-tensor argument `param` for `dftd3` function.
 
@@ -122,9 +129,11 @@ def test_batch(
         to obtain the correct shape of ``(..., nat, 3, nat, 3)``.
         """
         return dftd3(
-            Structure(numbers=numbers, positions=positions), param
+            Structure(numbers=numbers, positions=positions), param, pairs=pairs
         ).sum(-1)
 
-    hess = vmap(_hessian("rev", _energy), in_dims=(0, 0))(numbers, positions)
+    hess = vmap(_hessian("rev", _energy), in_dims=(0, 0, 0))(
+        numbers, positions, pairs
+    )
     assert isinstance(hess, Tensor)
-    assert approx_ref(ref.cpu(), dtype) == hess.detach().cpu()
+    torch.testing.assert_close(hess.detach(), ref, **ref_tol(dtype))

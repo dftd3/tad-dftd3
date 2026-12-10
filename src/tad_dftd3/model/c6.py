@@ -61,9 +61,14 @@ module picks between them at call time:
   ``nelements`` times more arithmetic, worthwhile because GEMM throughput is
   cheap relative to the memory this avoids.
 
-`factored_c6` (and with it `atomic_c6`) picks "fast" unless `numbers` is `vmap`-batched or `compile` is
-tracing, both answered by `tad_mctc.autograd.is_vmapped`, which is always
-true while `compile` traces. It inspects `numbers` itself rather than any
+Given the elements present up front (``elements``, a static tuple, e.g.
+:attr:`tad_dftd3.pairs.Pairs.elements`), `factored_c6` groups by those, as
+"fast" does, but without ``unique``: so also under `vmap` and `compile`,
+where the tuple is a constant (and, under `compile`, over all references).
+
+Otherwise, `factored_c6` (and with it `atomic_c6`) picks "fast" unless
+`numbers` is `vmap`-batched or `compile` is tracing, both answered by
+`tad_mctc.autograd.is_vmapped`, which is always true while `compile` traces. It inspects `numbers` itself rather than any
 global transform state, which matters in two ways: it stays on "fast" when a
 `vmap` is active but `numbers` is not the batched argument (e.g. `vmap`
 over positions only), and -- since neither path here uses a custom
@@ -76,7 +81,7 @@ call is the only place this ever needs checking.
 `factored_c6` stops before the closing GEMM: its :class:`AtomicC6` holds the
 per-atom factors, linear in ``nat``, and gives the C6 of single pairs, which
 is what the sum over a neighbour list needs (see
-:func:`tad_dftd3.twobody.dispersion2_sparse`).
+:func:`tad_dftd3.twobody.dispersion2`).
 """
 
 from __future__ import annotations
@@ -170,6 +175,11 @@ class AtomicC6(Node):
         """
         nel, nref = self.partial.shape[-2:]
 
+        # Indices of int64 for both differentiated lookups: with int32, the
+        # `index_add_` of their backward pass is about 4x slower on a CPU
+        # (the row index is int64 through `element`, from `searchsorted`).
+        idx_j = idx_j.long()
+
         # `index_select` on flat views: the gradient of a lookup is the size
         # of the table it reads, here linear in the number of atoms.
         partial = self.partial.reshape(-1, nref)
@@ -184,14 +194,17 @@ def factored_c6(
     numbers: Tensor,
     weights: Tensor,
     reference: Reference,
+    elements: tuple[int, ...] | None = None,
 ) -> AtomicC6:
     """
     Atomic dispersion coefficients, factored per atom, see :class:`AtomicC6`.
 
-    Outside ``vmap`` and ``torch.compile``, the factors are formed over the
-    elements present only and over the references these have, up to the
-    largest number of them (5 for H, C, N and O, out of 7): only the first
+    The factors are formed over the elements present only, and, outside
+    ``torch.compile``, over the references these have, up to the largest
+    number of them (5 for H, C, N and O, out of 7): only the first
     references of an element are defined, and the C6 of the others is zero.
+    Under ``vmap`` and ``torch.compile``, where the elements present cannot
+    be found, they must be given as `elements`, or all are used.
 
     Parameters
     ----------
@@ -201,32 +214,50 @@ def factored_c6(
         Weights of all reference systems of shape `(..., nat, 7)`.
     reference : Reference
         Reference systems for D3 model.
+    elements : tuple[int, ...] | None, optional
+        The elements of `numbers`, sorted, or of more systems, e.g. of the
+        batch a ``vmap`` maps over (see
+        :attr:`tad_dftd3.pairs.Pairs.elements`). The C6 of an atom of another
+        element is NaN. Defaults to the elements of `numbers`.
 
     Returns
     -------
     AtomicC6
         The factored C6 coefficients of all pairs of atoms.
     """
-    if is_vmapped(numbers):
-        # "safe": all elements, the atomic number is the index
-        elements = torch.arange(reference.c6.shape[0], device=numbers.device)
-        return _factors(numbers, weights, reference, elements, numbers)
+    if elements is None:
+        if is_vmapped(numbers):
+            # "safe": all elements, the atomic number is the index
+            every = torch.arange(reference.c6.shape[0], device=numbers.device)
+            return _factors(numbers, weights, reference, every, numbers)
 
-    # "fast": the elements present, sorted by `unique`. Not vmap/compile-safe
-    # (data-dependent shape), so only when neither applies, and then shared
-    # over any leading batch dimensions: an atom of a molecule that lacks one
-    # of the elements simply gets a zero contribution there.
-    elements = torch.unique(numbers)
-    element = torch.searchsorted(elements, numbers.contiguous())
+        # "fast": the elements present, sorted by `unique`. Not vmap/compile-
+        # safe (data-dependent shape), so only when neither applies, and then
+        # shared over any leading batch dimensions: an atom of a molecule that
+        # lacks one of the elements simply gets a zero contribution there.
+        present = torch.unique(numbers)
+        element = torch.searchsorted(present, numbers.contiguous())
+    else:
+        present = numbers.new_tensor(elements)
+        element = torch.searchsorted(present, numbers.contiguous())
+
+        # An element that is not given would silently take the C6 of its
+        # neighbour on the axis: NaN instead (no raise, under transforms).
+        element = element.clamp(max=len(elements) - 1)
+        known = present[element] == numbers
+        weights = torch.where(known.unsqueeze(-1), weights, torch.nan)
 
     # Each pair of atoms is a sum over the references of both, but only the
     # first few references of an element are defined (H 2, C 5, O 3, ...)
     # and the C6 of the others is zero: cut where that holds for every
     # element present. Exact, and it shrinks every per-pair lookup of the
-    # factors, and its gradient, by as much.
-    width = _reference_width(reference, elements)
+    # factors, and its gradient, by as much. It reads the table, which a
+    # graph cannot.
+    if torch.compiler.is_compiling():
+        return _factors(numbers, weights, reference, present, element)
+    width = _reference_width(reference, present)
     return _factors(
-        numbers, weights[..., :width], reference, elements, element, width
+        numbers, weights[..., :width], reference, present, element, width
     )
 
 

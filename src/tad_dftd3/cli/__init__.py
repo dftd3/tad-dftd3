@@ -26,7 +26,7 @@ coefficients, each energy term, backward pass).
 
    tad_dftd3 --func pbe0 structure.xyz
    tad_dftd3 --func b3lyp --damping zero --no-atm --grad --timing coord
-   tad_dftd3 --func pbe0 --neighbor dense --cuda --omp 4 POSCAR
+   tad_dftd3 --func pbe0 --cuda --omp 4 POSCAR
    tad_dftd3 --func pbe0 --nlist-only --timing structure.xyz
 
 The package splits into the argument parser (:mod:`._args`), the printed

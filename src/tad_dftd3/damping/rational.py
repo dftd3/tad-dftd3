@@ -34,7 +34,6 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-import torch
 from tad_mctc.typing import Tensor
 
 from .. import defaults
@@ -42,7 +41,6 @@ from .base import (
     DFTD_RADIUS_DEFAULTS,
     PairData,
     ThreeBodyDamping,
-    TripleData,
     TwoBodyDamping,
     pow6_pow8,
     scaled_radius,
@@ -79,15 +77,10 @@ class RationalThreeBody(ThreeBodyDamping):
     defaults: ClassVar[tuple[tuple[str, float], ...]] = DFTD_RADIUS_DEFAULTS
     label: ClassVar[str] = "Rational damping of the three-body term"
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
-        def pair(r2: Tensor, rdamp: Tensor) -> Tensor:
-            r3 = r2 * torch.sqrt(r2)
-            rpoly = scaled_radius(self, param, rdamp)
-            return r3 / (r3 + rpoly**3)
-
-        return (
-            self.value(param, "s9")
-            * pair(triples.r2ij, triples.rdampij)
-            * pair(triples.r2ik, triples.rdampik)
-            * pair(triples.r2jk, triples.rdampjk)
-        )
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
+        r = pairs.distances
+        r3 = r * r * r
+        rpoly = scaled_radius(self, param, pairs.rdamp)
+        return (r3 / (r3 + rpoly**3),)

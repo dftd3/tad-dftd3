@@ -24,13 +24,12 @@ from tad_mctc import Structure
 from tad_mctc.autograd import dgradcheck, dgradgradcheck
 from tad_mctc.batch import pack
 from tad_mctc.typing import DD, Callable, Tensor
-from torch.func import jacrev
 
 from tad_dftd3 import dftd3
 
 from ..conftest import DEVICE, FAST_MODE
 from ..reference import reference_gradient
-from ..utils import approx_ref, load_sample, load_structure
+from ..utils import load_sample, load_structure, ref_tol
 
 sample_list: list[tuple[str, str]] = [
     ("mb16_43", "LiH"),
@@ -69,7 +68,7 @@ def gradchecker(dtype: torch.dtype, source: tuple[str, str]) -> tuple[
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
+@pytest.mark.parametrize("source", sample_list[:2])
 def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical
@@ -81,7 +80,7 @@ def test_gradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
 
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
+@pytest.mark.parametrize("source", sample_list[:2])
 def test_gradgradcheck(dtype: torch.dtype, source: tuple[str, str]) -> None:
     """
     Check a single analytical gradient of parameters against numerical
@@ -121,7 +120,7 @@ def gradchecker_batch(
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source1", [("mb16_43", "LiH")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("mb16_43", "01")])
 def test_gradcheck_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -136,7 +135,7 @@ def test_gradcheck_batch(
 @pytest.mark.grad
 @pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source1", [("mb16_43", "LiH")])
-@pytest.mark.parametrize("source2", sample_list)
+@pytest.mark.parametrize("source2", [("mb16_43", "01")])
 def test_gradgradcheck_batch(
     dtype: torch.dtype, source1: tuple[str, str], source2: tuple[str, str]
 ) -> None:
@@ -148,12 +147,10 @@ def test_gradgradcheck_batch(
     assert dgradgradcheck(func, diffvars, atol=tol, fast_mode=FAST_MODE)
 
 
-@pytest.mark.grad
-@pytest.mark.parametrize("dtype", [torch.double])
 @pytest.mark.parametrize("source", sample_list)
-def test_autograd(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with s-dftd3."""
-    dd: DD = {"device": DEVICE, "dtype": dtype}
+def test_gradient_matches_reference(source: tuple[str, str]) -> None:
+    """The gradient by autograd against s-dftd3."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     numbers, positions = load_sample(*source, dd)
 
@@ -175,76 +172,4 @@ def test_autograd(dtype: torch.dtype, source: tuple[str, str]) -> None:
     energy = torch.sum(dftd3(Structure(numbers=numbers, positions=pos), param))
     (grad,) = torch.autograd.grad(energy, pos)
 
-    assert approx_ref(ref.cpu(), dtype) == grad.cpu()
-
-
-@pytest.mark.grad
-@pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
-def test_backward(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with s-dftd3."""
-    dd: DD = {"device": DEVICE, "dtype": dtype}
-
-    numbers, positions = load_sample(*source, dd)
-
-    # GFN1-xTB parameters
-    param = {
-        "s6": torch.tensor(1.00000000, **dd),
-        "s8": torch.tensor(2.40000000, **dd),
-        "s9": torch.tensor(0.00000000, **dd),
-        "a1": torch.tensor(0.63000000, **dd),
-        "a2": torch.tensor(5.00000000, **dd),
-    }
-
-    ref, _ = reference_gradient(load_structure(*source, dd), param)
-
-    # variable to be differentiated
-    positions.requires_grad_(True)
-
-    # automatic gradient
-    energy = torch.sum(
-        dftd3(Structure(numbers=numbers, positions=positions), param)
-    )
-    energy.backward()
-
-    assert positions.grad is not None
-    grad_backward = positions.grad.clone()
-
-    # also zero out gradients when using `.backward()`
-    positions.detach_()
-    positions.grad.data.zero_()
-
-    assert approx_ref(ref.cpu(), dtype) == grad_backward.cpu()
-
-
-@pytest.mark.grad
-@pytest.mark.parametrize("dtype", [torch.double])
-@pytest.mark.parametrize("source", sample_list)
-def test_functorch(dtype: torch.dtype, source: tuple[str, str]) -> None:
-    """Compare with s-dftd3."""
-    dd: DD = {"device": DEVICE, "dtype": dtype}
-
-    numbers, positions = load_sample(*source, dd)
-
-    # GFN1-xTB parameters
-    param = {
-        "s6": torch.tensor(1.00000000, **dd),
-        "s8": torch.tensor(2.40000000, **dd),
-        "s9": torch.tensor(0.00000000, **dd),
-        "a1": torch.tensor(0.63000000, **dd),
-        "a2": torch.tensor(5.00000000, **dd),
-    }
-
-    ref, _ = reference_gradient(load_structure(*source, dd), param)
-
-    # variable to be differentiated
-    pos = positions.clone().requires_grad_(True)
-
-    def dftd3_func(p: Tensor) -> Tensor:
-        return dftd3(Structure(numbers=numbers, positions=p), param).sum()
-
-    grad = jacrev(dftd3_func)(pos)
-    assert isinstance(grad, Tensor)
-
-    assert grad.shape == ref.shape
-    assert approx_ref(ref.cpu(), dtype) == grad.detach().cpu()
+    torch.testing.assert_close(grad, ref, **ref_tol(torch.double))

@@ -71,7 +71,15 @@ param = {
 }
 
 
-def _energy(numbers: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+# The neighbour lists are built outside `vmap` (their size depends on the
+# data): the pairs of each molecule, at common sizes, stacked.
+batch = mctc.Structure(numbers=numbers, positions=positions)
+pairs = d3.pairs.Pairs.build_stacked(batch, d3.Cutoff())
+
+
+def _energy(
+    numbers: torch.Tensor, positions: torch.Tensor, pairs: d3.pairs.Pairs
+) -> torch.Tensor:
     """
     Closure over non-tensor argument `param` for `dftd3` function.
 
@@ -79,7 +87,9 @@ def _energy(numbers: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
     to obtain the correct shape of ``(..., nat, 3, nat, 3)``.
     """
     return d3.dftd3(
-        mctc.Structure(numbers=numbers, positions=positions), param
+        mctc.Structure(numbers=numbers, positions=positions),
+        param,
+        pairs=pairs,
     ).sum(-1)
 
 
@@ -97,10 +107,10 @@ def hessian(
 
 
 hess_fn_single = hessian(_energy, argnums=1)
-hess_fn_batch = torch.func.vmap(hess_fn_single, in_dims=(0, 0))
+hess_fn_batch = torch.func.vmap(hess_fn_single, in_dims=(0, 0, 0))
 
 pos = positions.clone().requires_grad_(True)
-hess = hess_fn_batch(numbers, pos)
+hess = hess_fn_batch(numbers, pos, pairs)
 
 print(f"Shape of numbers  : {numbers.shape}")
 print(f"Shape of positions: {positions.shape}")

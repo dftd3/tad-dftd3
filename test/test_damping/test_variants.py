@@ -16,9 +16,9 @@ The damping variants against s-dftd3.
 
 Rational (BJ and its refit BJM, which has the same form), zero, modified
 zero, optimized power, CSO and Z damping of the two-body term, with the
-zero-damped three-body term. Energies and gradients of a molecule, a padded
-batch and a cell are compared to s-dftd3, the sparse evaluation to the dense
-one, and the energy is run under the transforms of ``torch``.
+zero-damped three-body term. Energies of a molecule, a padded batch and a
+cell, and the gradient of the cell, are compared to s-dftd3, and the energy
+is run under the transforms of ``torch``.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from tad_dftd3.damping import (
     ZTwoBody,
     damping_from_name,
 )
-from tad_dftd3.pairs import DensePairs, SparsePairs
+from tad_dftd3.pairs import Pairs
 
 from ..cells import cells
 from ..conftest import DEVICE, compile_test
@@ -148,85 +148,59 @@ def test_selected_by_the_parameters(variant: str) -> None:
 
 
 @pytest.mark.parametrize("variant", NAMES)
-@pytest.mark.parametrize("kind", ["molecule", "batch", "cell"])
-def test_energy(variant: str, kind: str) -> None:
-    param = make_param(variant)
-    ref_param = as_reference(param)
-
-    if kind == "batch":
-        structure = batch(variant)
-        energy = dftd3(structure, param)
-        ref = pack(
-            [reference_energy_per_atom(s, ref_param) for s in singles(variant)]
-        )
-        # padding atoms have no energy
-        assert (energy[structure.numbers == 0] == 0).all()
-    else:
-        structure = molecule(variant) if kind == "molecule" else cell(variant)
-        cut = None if kind == "molecule" else cutoff
-        energy = dftd3(structure, param, cutoff=cut or Cutoff())
-        ref = reference_energy_per_atom(structure, ref_param, cutoff=cut)
-
-    assert pytest.approx(ref.cpu(), abs=1e-10, rel=0) == energy.detach().cpu()
-
-
-@pytest.mark.parametrize("variant", NAMES)
 @pytest.mark.parametrize("kind", ["molecule", "cell"])
-def test_gradient(variant: str, kind: str) -> None:
+def test_energy(variant: str, kind: str) -> None:
     param = make_param(variant)
     structure = molecule(variant) if kind == "molecule" else cell(variant)
     cut = None if kind == "molecule" else cutoff
+
+    energy = dftd3(structure, param, cutoff=cut or Cutoff())
+    ref = reference_energy_per_atom(structure, as_reference(param), cutoff=cut)
+    torch.testing.assert_close(energy, ref, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("variant", NAMES)
+def test_gradient(variant: str) -> None:
+    param = make_param(variant)
+    structure = cell(variant)
 
     positions = structure.positions.clone().requires_grad_(True)
     energy = dftd3(
         structure.replace(positions=positions),
         param,
-        cutoff=cut or Cutoff(),
+        cutoff=cutoff,
     )
     (grad,) = torch.autograd.grad(energy.sum(), positions)
 
-    ref, _ = reference_gradient(structure, as_reference(param), cutoff=cut)
-    assert pytest.approx(ref.cpu(), abs=1e-9, rel=0) == grad.cpu()
+    ref, _ = reference_gradient(structure, as_reference(param), cutoff=cutoff)
+    torch.testing.assert_close(grad, ref, atol=1e-9, rtol=0)
 
 
 @pytest.mark.parametrize("variant", NAMES)
-def test_padded_gradient_is_finite(variant: str) -> None:
-    """Padding atoms (no radius, no atomic number) give no NaN."""
-    param = make_param(variant)
-    structure = batch()
+@pytest.mark.parametrize("dtype", [torch.double, torch.float])
+def test_batch(variant: str, dtype: torch.dtype) -> None:
+    """
+    A padded batch: each system is its own energy, the padding atoms (no
+    radius, no atomic number) have none and give no NaN, also in single
+    precision (CSO has an exponential).
+    """
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+    param = make_param(variant, dd)
+    structure = batch(variant).to(**dd)
     positions = structure.positions.clone().requires_grad_(True)
     energy = dftd3(structure.replace(positions=positions), param)
     (grad,) = torch.autograd.grad(energy.sum(), positions)
     assert torch.isfinite(grad).all()
+    assert (energy[structure.numbers == 0] == 0).all()
 
-
-@pytest.mark.parametrize("variant", NAMES)
-@pytest.mark.parametrize("kind", ["molecule", "batch", "cell"])
-def test_sparse_matches_dense(variant: str, kind: str) -> None:
-    param = make_param(variant)
-    structure = {
-        "molecule": molecule(),
-        "batch": batch(),
-        "cell": cells["urea"],
-    }[kind]
-    cut = Cutoff() if kind != "cell" else cutoff
-
-    pairs = SparsePairs.build(structure, cut)
-    dense = dftd3(structure, param, cutoff=cut, pairs=DensePairs())
-    sparse = dftd3(structure, param, cutoff=cut, pairs=pairs)
-    assert pytest.approx(dense.cpu(), abs=1e-10, rel=0) == sparse.cpu()
-
-
-@pytest.mark.parametrize("variant", NAMES)
-def test_float32_gradient(variant: str) -> None:
-    """No overflow (CSO has an exponential) in single precision."""
-    dd: DD = {"device": DEVICE, "dtype": torch.float}
-    param = make_param(variant, dd)
-    structure = molecule().to(**dd)
-    positions = structure.positions.clone().requires_grad_(True)
-    energy = dftd3(structure.replace(positions=positions), param)
-    (grad,) = torch.autograd.grad(energy.sum(), positions)
-    assert torch.isfinite(energy).all() and torch.isfinite(grad).all()
+    if dtype == torch.double:
+        ref = pack(
+            [
+                reference_energy_per_atom(s, as_reference(param))
+                for s in singles(variant)
+            ]
+        )
+        torch.testing.assert_close(energy.detach(), ref, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -260,13 +234,14 @@ def test_vmap(variant: str) -> None:
     param = make_param(variant)
     structure = batch()
     pos = structure.positions
+    pairs = Pairs.build_stacked(structure, Cutoff())
 
-    def energy(n: Tensor, p: Tensor) -> Tensor:
-        return dftd3(Structure(numbers=n, positions=p), param)
+    def energy(n: Tensor, p: Tensor, pairs: Pairs) -> Tensor:
+        return dftd3(Structure(numbers=n, positions=p), param, pairs=pairs)
 
-    batched = torch.func.vmap(energy)(structure.numbers, pos)
+    batched = torch.func.vmap(energy)(structure.numbers, pos, pairs)
     looped = dftd3(structure, param)
-    assert pytest.approx(looped.cpu(), abs=1e-10, rel=0) == batched.cpu()
+    torch.testing.assert_close(batched, looped, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize("variant", NAMES)
@@ -281,7 +256,7 @@ def test_jacrev_jacfwd(variant: str) -> None:
 
     rev = torch.func.jacrev(energy)(structure.positions)
     fwd = torch.func.jacfwd(energy)(structure.positions)
-    assert pytest.approx(rev.cpu(), abs=1e-10, rel=0) == fwd.cpu()
+    torch.testing.assert_close(fwd, rev, atol=1e-10, rtol=0)
 
 
 @requires_compile
@@ -291,10 +266,15 @@ def test_jacrev_jacfwd(variant: str) -> None:
 def test_compile_fullgraph(variant: str) -> None:
     param = make_param(variant)
     structure = load_structure("mb16_43", "SiH4", DD64)
+    pairs = Pairs.build(structure, Cutoff())
 
     def energy(p: Tensor) -> Tensor:
-        return dftd3(Structure(numbers=structure.numbers, positions=p), param)
+        return dftd3(
+            Structure(numbers=structure.numbers, positions=p),
+            param,
+            pairs=pairs,
+        )
 
     ref = energy(structure.positions)
     out = compile_test(energy, fullgraph=True)(structure.positions)
-    assert pytest.approx(ref.cpu(), abs=1e-10, rel=0) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=1e-10, rtol=0)

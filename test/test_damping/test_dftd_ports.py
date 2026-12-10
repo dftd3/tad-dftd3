@@ -16,10 +16,11 @@
 The dampings ported from dftd in the D3 energy.
 
 There are no reference values for them yet: dftd is work in progress, and
-s-dftd3 does not have them. Every one of them goes through `dftd3`: the
-sparse evaluation agrees with the dense one for a molecule, a padded batch
-and a cell, the gradient of a padded batch is finite, and the energy runs
-under the transforms of ``torch``. The Koide damping is not tested yet.
+s-dftd3 does not have them. Every one of them goes through `dftd3`: it
+changes the energy of a cell, a padded batch agrees with its molecules
+alone and has a finite gradient, and the energy runs under the transforms of
+``torch``. The Koide damping is not
+tested yet.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from tad_mctc.typing import DD, Tensor
 
 from tad_dftd3 import Cutoff, Damping, DampingParam, dftd3
 from tad_dftd3.damping import damping_from_name
-from tad_dftd3.pairs import DensePairs, SparsePairs
+from tad_dftd3.pairs import Pairs
 
 from ..cells import cells
 from ..conftest import DEVICE, compile_test
@@ -93,14 +94,16 @@ def molecule() -> Structure:
     return load_structure("mb16_43", "SiH4", DD64)
 
 
+def singles() -> list[Structure]:
+    return [
+        load_structure("mb16_43", "LiH", DD64),
+        load_structure("mb16_43", "SiH4", DD64),
+    ]
+
+
 def batch() -> Structure:
     """Two molecules of different size, so the smaller one is padded."""
-    return pack_structures(
-        [
-            load_structure("mb16_43", "LiH", DD64),
-            load_structure("mb16_43", "SiH4", DD64),
-        ]
-    )
+    return pack_structures(singles())
 
 
 def cell() -> Structure:
@@ -109,9 +112,10 @@ def cell() -> Structure:
 
 @pytest.mark.parametrize("name", NAMES)
 def test_differs_from_d3(name: str) -> None:
-    """The damping changes the energy, so the tests below can see it."""
+    """The damping changes the energy of a cell, so the tests below can see
+    it."""
     damping, param = _case(name)
-    structure = molecule()
+    structure = cell()
 
     out = dftd3(structure, param, cutoff=cutoff, damping=damping)
     ref = dftd3(structure, param, cutoff=cutoff, damping=CASES[name][1])
@@ -119,39 +123,32 @@ def test_differs_from_d3(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("kind", ["molecule", "batch", "cell"])
-def test_sparse_matches_dense(name: str, kind: str) -> None:
-    """The neighbour-list evaluation of every term agrees with the dense."""
-    damping, param = _case(name)
-    structure = {"molecule": molecule, "batch": batch, "cell": cell}[kind]()
-    pairs = SparsePairs.build(
-        structure, cutoff, three_body=damping.three is not None
-    )
-
-    dense = dftd3(
-        structure, param, cutoff=cutoff, damping=damping, pairs=DensePairs()
-    )
-    sparse = dftd3(
-        structure, param, cutoff=cutoff, damping=damping, pairs=pairs
-    )
-    assert pytest.approx(dense.cpu(), abs=1e-12, rel=0) == sparse.cpu()
-
-
-@pytest.mark.parametrize("name", NAMES)
-def test_padded_gradient_is_finite(name: str) -> None:
-    """Padding atoms and the masked pairs and triples give no NaN."""
+def test_batch_matches_singles(name: str) -> None:
+    """
+    The padding atoms of a batch and their pairs and triples add nothing:
+    each system of the batch has the energy it has alone, and the gradient
+    is finite, zero for the padding.
+    """
     damping, param = _case(name)
     structure = batch()
     positions = structure.positions.clone().requires_grad_(True)
-    energy = dftd3(
+    batched = dftd3(
         structure.replace(positions=positions),
         param,
         cutoff=cutoff,
         damping=damping,
     )
-    (grad,) = torch.autograd.grad(energy.sum(), positions)
-    assert torch.isfinite(energy).all() and torch.isfinite(grad).all()
+    (grad,) = torch.autograd.grad(batched.sum(), positions)
+    assert torch.isfinite(grad).all()
     assert (grad[structure.numbers == 0] == 0).all()
+
+    for i, single in enumerate(singles()):
+        alone = dftd3(single, param, cutoff=cutoff, damping=damping)
+        nat = single.numbers.shape[-1]
+        torch.testing.assert_close(
+            batched[i, :nat].detach(), alone, atol=1e-12, rtol=0
+        )
+        assert (batched[i, nat:] == 0).all()
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -159,17 +156,24 @@ def test_vmap(name: str) -> None:
     damping, param = _case(name)
     structure = batch()
 
-    def energy(n: Tensor, p: Tensor) -> Tensor:
+    pairs = Pairs.build_stacked(
+        structure, cutoff, three_body=damping.three is not None
+    )
+
+    def energy(n: Tensor, p: Tensor, pairs: Pairs) -> Tensor:
         return dftd3(
             Structure(numbers=n, positions=p),
             param,
             cutoff=cutoff,
             damping=damping,
+            pairs=pairs,
         )
 
-    batched = torch.func.vmap(energy)(structure.numbers, structure.positions)
+    batched = torch.func.vmap(energy)(
+        structure.numbers, structure.positions, pairs
+    )
     looped = dftd3(structure, param, cutoff=cutoff, damping=damping)
-    assert pytest.approx(looped.cpu(), abs=1e-10, rel=0) == batched.cpu()
+    torch.testing.assert_close(batched, looped, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -187,7 +191,7 @@ def test_jacrev_jacfwd(name: str) -> None:
 
     rev = torch.func.jacrev(energy)(structure.positions)
     fwd = torch.func.jacfwd(energy)(structure.positions)
-    assert pytest.approx(rev.cpu(), abs=1e-10, rel=0) == fwd.cpu()
+    torch.testing.assert_close(fwd, rev, atol=1e-10, rtol=0)
 
 
 @requires_compile
@@ -196,6 +200,7 @@ def test_jacrev_jacfwd(name: str) -> None:
 def test_compile_fullgraph(name: str) -> None:
     damping, param = _case(name)
     structure = molecule()
+    pairs = Pairs.build(structure, cutoff, three_body=damping.three is not None)
 
     def energy(p: Tensor) -> Tensor:
         return dftd3(
@@ -203,11 +208,12 @@ def test_compile_fullgraph(name: str) -> None:
             param,
             cutoff=cutoff,
             damping=damping,
+            pairs=pairs,
         )
 
     ref = energy(structure.positions)
     out = compile_test(energy, fullgraph=True)(structure.positions)
-    assert pytest.approx(ref.cpu(), abs=1e-10, rel=0) == out.cpu()
+    torch.testing.assert_close(out, ref, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize(

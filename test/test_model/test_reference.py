@@ -16,14 +16,14 @@
 Test the reference.
 """
 
-from typing import Any, TypedDict
+from typing import TypedDict
 from unittest.mock import patch
 
 import pytest
 import torch
 from tad_mctc import Structure
 from tad_mctc.convert import str_to_device
-from tad_mctc.typing import DD, MockTensor, Tensor
+from tad_mctc.typing import DD
 
 from tad_dftd3 import reference
 
@@ -165,4 +165,4 @@ def test_dftd3_does_not_copy_reference() -> None:
         param,
         ref=reference.Reference.load(dtype=torch.float64),
     )
-    assert pytest.approx(ref.cpu()) == energy.cpu()
+    torch.testing.assert_close(energy, ref, atol=1e-12, rtol=1e-6)

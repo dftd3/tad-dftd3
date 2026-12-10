@@ -34,6 +34,8 @@ __all__ = [
     "RS9",
     "ALP",
     "MAX_ELEMENT",
+    "MAX_TRIPLES_CPU",
+    "MAX_TRIPLES_GPU",
 ]
 
 # DFT-D3
@@ -93,6 +95,19 @@ RS9 = 4.0 / 3.0
 
 ALP = 14.0
 """Exponent of zero damping function (14.0)."""
+
+# evaluation
+
+MAX_TRIPLES_CPU = 65_536
+"""Triangles of the blocks of the three-body term evaluated at once in
+PyTorch on a CPU (65536, 128 blocks): a chunk whose intermediates stay in
+its cache."""
+
+MAX_TRIPLES_GPU = 16_777_216
+"""Triangles of the blocks of the three-body term evaluated at once in
+PyTorch on a GPU (or any other device than the CPU), 16777216 (32768
+blocks): with 2048 blocks, the work of each chunk is too small, and energy
+and forces are 2x to 4x slower."""
 
 # other
 

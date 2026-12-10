@@ -29,476 +29,294 @@ The three-body, Axilrod-Teller-Muto (ATM) dispersion term.
     f_\text{damp} &=
     \dfrac{1}{1+ 6 \left(\overline{R}_\text{ABC}\right)^{-16}}
 
-The functions here evaluate the geometry of the term: the angular factor
-and the cutoff of every triple. The damping, with the scaling `s9`, is a
-:class:`~tad_dftd3.damping.ThreeBodyDamping` they call for every triple with
-its :class:`~tad_dftd3.damping.TripleData`, as dftd calls ``get_3b_damp``;
-D3 gives it the van-der-Waals radii of the pairs. There is one function per
-way of enumerating the triples, without any dispatch between them (that is
-done by :func:`tad_dftd3.disp.dispersion3`):
+Everything in the energy of a triple but its angular factor is a product
+over its three pairs, the damping too (see
+:class:`~tad_dftd3.damping.ThreeBodyDamping`): with ``u = r**2`` and
+``g = sqrt(|c6|) / r**3`` of each pair, the energy is
 
-- :func:`dispersion_atm`: all triples of a molecule, ``O(nat**3)`` memory.
-- :func:`dispersion_atm_periodic`: a cell, every atom of the cell with all
-  pairs of periodic images within the cutoff, as s-dftd3.
-- :func:`dispersion_atm_sparse`: the triples of a neighbour list, for a
-  molecule or a cell.
+.. math::
 
-All three share the energy of a triple, :func:`atm_term`.
+    E^\text{ABC} f_\text{damp} = g_\text{AB} g_\text{AC} g_\text{BC}
+    \left(\frac{3}{8} \frac{(u_\text{AB} + u_\text{BC} - u_\text{AC})
+    (u_\text{AB} - u_\text{BC} + u_\text{AC})
+    (-u_\text{AB} + u_\text{BC} + u_\text{AC})}
+    {u_\text{AB} u_\text{AC} u_\text{BC}} + 1\right)
+    f_\text{damp}\left(\prod \phi\right),
 
-Over a neighbour list (in the conventions of :mod:`tad_dftd3.twobody`), the
-term runs over the triangles of the list, a
-:class:`~tad_mctc.neighbor.triples.TripleList`: the distance, C6 and radii of
-each pair of the list are formed once, and each triple only looks up those
-of its three sides. Given a list, the term builds its triangles when it is
-called, which is data dependent. Built beforehand (as
-:class:`~tad_dftd3.pairs.SparsePairs` holds them) and passed instead of the
-list, they are reused for as long as the list is (e.g. over the steps of a
-molecular dynamics), and the term is fixed-shape tensor algebra, which
-survives ``torch.compile(fullgraph=True)`` and ``vmap``.
+with the factors :math:`\phi` of each pair of the damping. So everything
+that costs (square roots, powers, the switch of the smooth cutoff, the
+cutoff itself, as ``g = 0``) is done once per pair, in :func:`pair_factors`,
+and a triple, in :func:`atm_term`, only multiplies the factors of its three
+pairs. For a cell, the triples are those of an atom of the cell with two
+images, as in s-dftd3.
+
+:func:`dispersion_atm` (in the conventions of :mod:`tad_dftd3.twobody`)
+runs over the tiles of the term (see :mod:`tad_dftd3.tiles`): clusters of
+eight atoms, whose triangles are dense ``8 x 8 x 8`` blocks, of a triangle
+of clusters, of a pair of clusters or of a cluster alone. No triangle is
+stored, nor looked up: a block takes the factors of its three sides, and
+the triangles of every block are evaluated at once. On a GPU, Triton
+kernels sum the blocks, forward and backward, from the factors formed here,
+which autograd differentiates; elsewhere, and wherever the kernels cannot
+run (a ``torch.func`` transform, a second derivative, another damping),
+the same blocks are evaluated in PyTorch, to any order and under every
+transform.
+
+Eagerly on a CPU, the triangles of the averaged zero damping (D3's and
+D4's) and of a damping that is a product over the pairs (the screened
+rational damping) are summed instead by tad-mctc's optional native
+extension, where it is requested
+(:func:`tad_mctc.neighbor.atm.atm_energy`), over the triangles of a
+neighbour list searched for at the call: from the factors formed here,
+forward and backward in one pass over the triangles each, several times
+faster than the blocks in PyTorch for energy and forces, while autograd
+still differentiates the factors. These are then formed in chunks, and
+again in the backward pass, so that what autograd keeps of them is never
+held for all pairs at once (forces of a large system take about 40% less
+memory).
+
+The tiles are built beforehand (see :class:`~tad_dftd3.pairs.Pairs`) and
+reused for as long as they hold every pair (e.g. over the steps of a
+molecular dynamics), with shapes that stay the same over rebuilds, and the
+term is fixed-shape tensor algebra, which survives
+``torch.compile(fullgraph=True)`` and ``vmap``.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import math
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple
+
 import torch
 from tad_mctc import storch
-from tad_mctc.batch import real_pairs, real_triples
+from tad_mctc.autograd import is_vmapped
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord.common import _periodic_images
 from tad_mctc.neighbor import gather_index
-from tad_mctc.neighbor.images import PeriodicShifts
-from tad_mctc.neighbor.list import NeighborList
-from tad_mctc.neighbor.triples import TripleList
-from tad_mctc.typing import DD, TableFunction, Tensor
+from tad_mctc.neighbor.atm import atm_energy, runs_natively
+from tad_mctc.neighbor.list import build_neighborlist
+from tad_mctc.neighbor.triangles import Triangles
+from tad_mctc.typing import TableFunction, Tensor
+from torch.autograd import forward_ad
+from torch.utils import _pytree as pytree
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from . import defaults
 from .cutoff import smooth_cutoff
-from .damping.base import ThreeBodyDamping, TripleData
+from .damping.base import PairData, ThreeBodyDamping
 from .damping.param import DampingParam
-from .damping.zero import ZeroThreeBodyD3
+from .damping.zero import AveragedZeroThreeBody, ZeroThreeBodyD3
 from .model.c6 import AtomicC6
-from .pairvalues import PairRadii, pair_radii, slot_values
+from .pairvalues import PairRadii, slot_values
+from .tiles import Tiles
 
-__all__ = [
-    "atm_term",
-    "dispersion_atm",
-    "dispersion_atm_periodic",
-    "dispersion_atm_sparse",
-]
+__all__ = ["PairFactors", "atm_term", "dispersion_atm", "pair_factors"]
+
+_TRITON = importlib.util.find_spec("triton") is not None
+"""Whether Triton is installed, for the kernels of the tiled term (read once:
+not under ``torch.compile``)."""
+
+_TILE_CHUNK = 1 << 16
+"""Tiles whose pair factors the tiled term forms at once."""
+
+_LANES_GPU = 32
+"""Copies of the energies of the atoms on a GPU (or any other device than
+the CPU), summed at the end of a chunk of blocks in PyTorch: block ``b``
+adds to copy ``b % 32``. Consecutive blocks share their clusters, whose
+atomic adds would wait for each other (slower energies of a large system,
+and a larger rounding error in ``float32``)."""
+
+_ENTRY_CHUNK = 1 << 16
+"""Entries of an index whose pair factors the native sum forms at once, at
+least: a chunk is at least as large as the number of atoms, since each
+chunk's backward pass forms gradients of per-atom size."""
 
 
-def dispersion_atm(
-    structure: Structure,
-    c6: Tensor,
-    param: DampingParam,
-    *,
-    damping: ThreeBodyDamping = ZeroThreeBodyD3(),
-    rvdw_table: Tensor | TableFunction | None = None,
-    r4r2_table: Tensor | TableFunction | None = None,
-    cutoff: float = defaults.D3_DISP3_CUTOFF,
-    width: float = defaults.D3_DISP3_WIDTH,
-) -> Tensor:
-    """
-    Axilrod-Teller-Muto dispersion term of a molecule, over all triples of
-    atoms. This takes ``O(nat**3)`` memory, whatever the cutoff.
+class PairFactors(NamedTuple):
+    """The factors of pairs of which the energy of a triple is formed (see
+    the module docstring), every one of the shape of the pairs."""
 
-    Parameters
-    ----------
-    structure : Structure
-        The system, a molecule: atomic numbers and Cartesian coordinates,
-        single or batched (see :func:`tad_dftd3.disp.dftd3`).
-    c6 : Tensor
-        Atomic C6 dispersion coefficients.
-    param : DampingParam
-        DFT-D3 damping parameters, read by `damping`.
-    damping : ThreeBodyDamping, optional
-        The damping. Defaults to zero damping.
-    rvdw_table : Tensor | TableFunction | None, optional
-        Van der Waals radii per element pair, indexed by atomic numbers, of
-        shape ``(104, 104)``, or ``None`` for
-        :func:`tad_mctc.data.radii.VDW_PAIRWISE`.
-    r4r2_table : Tensor | TableFunction | None, optional
-        r⁴ over r² expectation values per element, of shape ``(119,)``, or
-        ``None`` for :func:`tad_dftd3.data.R4R2`. Both tables give the radii
-        of the pairs, see :func:`tad_dftd3.pairvalues.pair_radii`.
-    cutoff : float, optional
-        Real-space cutoff, in Bohr. A triple is dropped as a whole if one of
-        its three distances is beyond it. Defaults to
-        :data:`tad_dftd3.defaults.D3_DISP3_CUTOFF`.
-    width : float, optional
-        Width of the smooth cutoff, in Bohr: a triple is scaled by the switch
-        of each of its three distances, see :mod:`tad_dftd3.cutoff`. Defaults
-        to zero, a hard cutoff.
+    u: Tensor
+    """Squared distance, one beyond the cutoff."""
 
-    Returns
-    -------
-    Tensor
-        Atom-resolved ATM dispersion energy.
+    g: Tensor
+    """``sqrt(|c6|) / r**3``, times the switch of the smooth cutoff, zero
+    beyond the cutoff."""
 
-    Raises
-    ------
-    ValueError
-        If `structure` is a periodic cell, see :func:`dispersion_atm_periodic`.
-    """
-    if structure.lattice is not None:
-        raise ValueError(
-            "'structure' is a periodic cell; use 'dispersion_atm_periodic' "
-            "with its periodic image shifts (see 'DensePairs.build')."
+    damping: tuple[Tensor, ...]
+    """The factors of the damping, see
+    :meth:`~tad_dftd3.damping.ThreeBodyDamping.factors`."""
+
+    def take(self, index: Tensor) -> PairFactors:
+        """The factors of the pairs `index`."""
+        return PairFactors(
+            self.u.index_select(0, index),
+            self.g.index_select(0, index),
+            tuple(f.index_select(0, index) for f in self.damping),
         )
 
-    numbers, positions = structure.numbers, structure.positions
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
+    def append_null(self) -> PairFactors:
+        """The factors with one more pair, last, which zeroes any triple
+        it is a side of (``g = 0``), with finite other factors (ones)."""
 
-    radii = pair_radii(structure, rvdw_table, r4r2_table)
+        def append(values: Tensor, fill: float) -> Tensor:
+            null = values.new_full((1, *values.shape[1:]), fill)
+            return torch.cat([values, null])
 
-    mask_pairs = real_pairs(numbers, mask_diagonal=True)
-    mask_triples = real_triples(numbers, mask_self=True)
-
-    eps = torch.tensor(torch.finfo(positions.dtype).eps, **dd)
-
-    # C9_ABC = sqrt(|C6_AB * C6_AC * C6_BC|), scaled by `s9` in the damping
-    c9 = storch.safe_sqrt(
-        torch.abs(c6.unsqueeze(-1) * c6.unsqueeze(-2) * c6.unsqueeze(-3))
-    )
-
-    # actually faster than other alternatives
-    # very slow: (pos.unsqueeze(-2) - pos.unsqueeze(-3)).pow(2).sum(-1)
-    distances = torch.pow(
-        torch.where(
-            mask_pairs,
-            storch.cdist(positions, positions, p=2),
-            eps,
-        ),
-        2.0,
-    )
-
-    # the triples (i, j, k) as the three sides of the broadcast, like the
-    # other enumerations; `mask_triples` drops padding and repeated atoms
-    energy = atm_term(
-        distances.unsqueeze(-1),
-        distances.unsqueeze(-2),
-        distances.unsqueeze(-3),
-        _sides(radii.rdamp),
-        _sides(radii.rvdw),
-        damping,
-        param,
-        cutoff,
-        width,
-        mask_triples,
-    )
-    return torch.sum(energy * c9, dim=(-2, -1)) / 6.0
-
-
-def _sides(table: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """The pairs ij, ik and jk of all triples ``(i, j, k)`` of a pair table
-    ``(..., nat, nat)``, as the three sides of a broadcast."""
-    return table.unsqueeze(-1), table.unsqueeze(-2), table.unsqueeze(-3)
-
-
-def atm_term(
-    r2ij: Tensor,
-    r2ik: Tensor,
-    r2jk: Tensor,
-    rdamp: tuple[Tensor, Tensor, Tensor],
-    rvdw: tuple[Tensor, Tensor, Tensor],
-    damping: ThreeBodyDamping,
-    param: DampingParam,
-    cutoff: float,
-    width: float,
-    valid: Tensor | None = None,
-) -> Tensor:
-    """
-    Angular part, damping (with `s9`) and switch of triples, without the
-    ``sqrt(|c6 c6 c6|)``, from their squared side lengths and the two radii
-    a three-body damping reads of their pairs ij, ik and jk (`rdamp` and
-    `rvdw`, as in :class:`~tad_dftd3.pairvalues.PairRadii`), which must be
-    positive. Zero for a triple that is not `valid` or has a side beyond
-    `cutoff`: a triple is kept or dropped as a whole, like s-dftd3.
-
-    The sides of a dropped triple are replaced before any square root, so
-    the derivatives stay finite whatever the caller's enumeration holds.
-    """
-    cutoff2 = cutoff * cutoff
-    mask = (r2ij <= cutoff2) & (r2ik <= cutoff2) & (r2jk <= cutoff2)
-    if valid is not None:
-        mask = mask & valid
-
-    one = torch.ones_like(r2ij)
-    r2ij = torch.where(mask, r2ij, one)
-    r2ik = torch.where(mask, r2ik, one)
-    r2jk = torch.where(mask, r2jk, one)
-
-    r2 = r2ij * r2ik * r2jk
-    r1 = torch.sqrt(r2)
-    r3 = r1 * r2
-    r5 = r2 * r3
-
-    triples = TripleData(r1, r2ij, r2ik, r2jk, *rdamp, *rvdw)
-    fdamp = damping(triples, param)
-
-    s = (r2ij + r2jk - r2ik) * (r2ij - r2jk + r2ik) * (-r2ij + r2jk + r2ik)
-    ang = torch.where(mask, 0.375 * s / r5 + 1.0 / r3, torch.zeros_like(r5))
-
-    # smooth cutoff of each of the three distances
-    if width > 0.0:
-        ang = (
-            ang
-            * smooth_cutoff(torch.sqrt(r2ij), cutoff, width)
-            * smooth_cutoff(torch.sqrt(r2ik), cutoff, width)
-            * smooth_cutoff(torch.sqrt(r2jk), cutoff, width)
+        return PairFactors(
+            append(self.u, 1.0),
+            append(self.g, 0.0),
+            tuple(append(f, 1.0) for f in self.damping),
         )
 
-    return ang * fdamp
 
-
-def dispersion_atm_periodic(
-    structure: Structure,
-    c6: Tensor,
-    param: DampingParam,
-    shifts: PeriodicShifts,
-    *,
-    damping: ThreeBodyDamping = ZeroThreeBodyD3(),
-    rvdw_table: Tensor | TableFunction | None = None,
-    r4r2_table: Tensor | TableFunction | None = None,
-    cutoff: float = defaults.D3_DISP3_CUTOFF,
-    width: float = defaults.D3_DISP3_WIDTH,
-    max_triples: int = 2_000_000,
-    checkpoint: bool = False,
-) -> Tensor:
-    """
-    Axilrod-Teller-Muto dispersion term of a periodic cell: every atom ``i``
-    of the cell with every pair of atoms or images of atoms within `cutoff`
-    of it (also images of ``i`` itself), as s-dftd3.
-
-    The energy of an atom is the sum over its triples divided by six: every
-    triple of the crystal is counted from each of its three atoms, with its
-    other two in both orders, which is its equal share of the three.
-
-    The legs from ``i`` are the images within the cutoff, picked from the
-    grid of atoms and shifts, and the pairs of them are formed in blocks of
-    at most `max_triples`. So memory follows the number of images within the
-    cutoff of an atom (``O(n_image**2)`` triples per atom), not the shift
-    table. The pick is data dependent, so this does not survive ``vmap`` or
-    ``torch.compile(fullgraph=True)``; for those, see
-    :func:`dispersion_atm_sparse`.
-
-    Parameters
-    ----------
-    structure : Structure
-        The system, a periodic cell, see :func:`tad_dftd3.disp.dftd3`.
-    c6 : Tensor
-        Atomic C6 dispersion coefficients.
-    param : DampingParam
-        DFT-D3 damping parameters, read by `damping`.
-    shifts : PeriodicShifts
-        Periodic image shifts, built at least at `cutoff`, e.g. the
-        ``disp3`` table of :meth:`tad_dftd3.pairs.DensePairs.build`.
-    damping, rvdw_table, r4r2_table, cutoff, width
-        See :func:`dispersion_atm`.
-    max_triples : int, optional
-        Upper bound on the triples held in memory at once in the forward
-        pass. Defaults to ``2_000_000``.
-    checkpoint : bool, optional
-        Recompute each block in the backward pass instead of keeping its
-        intermediates. Any derivative order, but not ``vmap``. Defaults to
-        ``False``.
-
-    Returns
-    -------
-    Tensor
-        Atom-resolved ATM dispersion energy.
-
-    Raises
-    ------
-    ValueError
-        If `structure` has no lattice, or `shifts` does not cover it at
-        `cutoff`.
-    """
-    numbers, positions = structure.numbers, structure.positions
-    lattice, periodic = structure.lattice, structure.periodic
-    if lattice is None or periodic is None:
-        raise ValueError("'structure' has no lattice; use 'dispersion_atm'.")
-
-    shifts.check_compatible(structure, cutoff)
-
-    radii = pair_radii(structure, rvdw_table, r4r2_table)
-
-    # as for the pair terms: the atoms folded into the central cell, which
-    # the shifts are built for, the translation of each image and which
-    # `(i, j, image)` are real pairs
-    images = _periodic_images(
-        numbers, positions, lattice, shifts.shifts, periodic
-    )
-    assert images.translations is not None
-
-    nat, n_shift = positions.shape[-2], shifts.shifts.shape[0]
-    folded = images.positions.reshape(-1, nat, 3)
-    n_system = folded.shape[0]
-    translations = images.translations.reshape(-1, n_shift, 3)
-    translations = translations.expand(n_system, n_shift, 3)
-    valid = images.valid.reshape(n_system, nat, nat, n_shift)
-    valid = valid.expand(n_system, nat, nat, n_shift)
-
-    c6_systems = c6.reshape(n_system, nat, nat)
-    radii_systems = radii.map(lambda r: r.reshape(n_system, nat, nat))
-
-    cutoff2 = cutoff * cutoff
-    eps = torch.finfo(positions.dtype).eps
-    zero = torch.zeros((), device=positions.device, dtype=positions.dtype)
-
-    energies = []
-    for system in range(n_system):
-        c6_sys = c6_systems[system]
-        radii_sys = radii_systems.map(lambda r: r[system])
-
-        for i in range(nat):
-            # (nat, n_shift, 3): from atom `i` to every image of every atom
-            vectors = (
-                folded[system].unsqueeze(1)
-                - folded[system, i]
-                + translations[system].unsqueeze(0)
-            )
-            r2 = vectors.pow(2).sum(-1)
-
-            with torch.no_grad():
-                keep = valid[system, i] & (r2 <= cutoff2) & (r2 >= eps)
-                atoms, shift_idx = torch.nonzero(keep, as_tuple=True)
-
-            legs = vectors.reshape(-1, 3).index_select(
-                0, atoms * n_shift + shift_idx
-            )
-            c6_i = c6_sys[i].index_select(0, atoms)
-            radii_i = radii_sys.map(lambda r: r[i].index_select(0, atoms))
-
-            # At least one block, empty for an atom without legs, so that the
-            # energy is still part of the graph of the positions (with a zero
-            # gradient), also if no atom has any.
-            n_leg = atoms.shape[0]
-            energy = zero
-            block = max(1, max_triples // max(n_leg, 1))
-            for start in range(0, max(n_leg, 1), block):
-                rows = slice(start, start + block)
-                args = (
-                    legs[rows],
-                    legs,
-                    atoms[rows],
-                    atoms,
-                    c6_i[rows],
-                    c6_i,
-                    radii_i.map(lambda r: r[rows]),
-                    radii_i,
-                    c6_sys,
-                    radii_sys,
-                    damping,
-                    param,
-                    cutoff,
-                    width,
-                )
-                if checkpoint:
-                    energy = energy + _torch_checkpoint(
-                        _periodic_block_energy, *args, use_reentrant=False
-                    )
-                else:
-                    energy = energy + _periodic_block_energy(*args)
-
-            energies.append(energy)
-
-    return torch.stack(energies).reshape(numbers.shape)
-
-
-def _periodic_block_energy(
-    vec_a: Tensor,
-    vec_b: Tensor,
-    atom_a: Tensor,
-    atom_b: Tensor,
-    c6_a: Tensor,
-    c6_b: Tensor,
-    radii_a: PairRadii,
-    radii_b: PairRadii,
+def pair_factors(
+    r2: Tensor,
+    real: Tensor,
     c6: Tensor,
     radii: PairRadii,
     damping: ThreeBodyDamping,
     param: DampingParam,
     cutoff: float,
     width: float,
+) -> PairFactors:
+    """
+    The factors of pairs of which the energy of a triple is formed, see
+    the module docstring. A pair that is not `real`, or beyond `cutoff`,
+    drops every triple it is a side of (``g = 0``), as s-dftd3 drops a
+    triple as a whole.
+
+    The distance of such a pair is replaced before any square root, so the
+    derivatives stay finite whatever the caller's enumeration holds (e.g.
+    padding at zero distance).
+
+    Parameters
+    ----------
+    r2 : Tensor
+        Squared distances of the pairs.
+    real : Tensor
+        Which pairs are real, not padding.
+    c6, radii
+        C6 coefficients and :class:`~tad_dftd3.pairvalues.PairRadii` of
+        the pairs, broadcast against `r2`.
+    damping : ThreeBodyDamping
+        The damping, whose factors of the pairs are formed here.
+    param : DampingParam
+        Damping parameters, read by `damping`.
+    cutoff : float
+        Real-space cutoff, in Bohr.
+    width : float
+        Width of the smooth cutoff, in Bohr. Zero is a hard cutoff.
+
+    Returns
+    -------
+    PairFactors
+        The factors, of the shape of `r2`.
+    """
+    live = real & (r2 <= cutoff * cutoff)
+    u = torch.where(live, r2, torch.ones_like(r2))
+    r = torch.sqrt(u)
+
+    g = storch.safe_sqrt(torch.abs(c6)) / (u * r)
+    if width > 0.0:  # a static choice, the hard cutoff needs no switch
+        g = g * smooth_cutoff(r, cutoff, width)
+    g = torch.where(live, g, torch.zeros_like(g))
+
+    pairs = PairData(r, radii.qq, c6, radii.rvdw, radii.znum, radii.rdamp)
+    return PairFactors(u, g, damping.factors(pairs, param))
+
+
+def atm_term(
+    ij: PairFactors,
+    ik: PairFactors,
+    jk: PairFactors,
+    damping: ThreeBodyDamping,
+    param: DampingParam,
 ) -> Tensor:
     """
-    Sum of the ATM energy of the triples of one atom ``i`` of the cell with
-    each of the ``A`` images in ``a`` and each of the ``B`` in ``b``, over
-    the ``A * B`` combinations, divided by six (the dense sum runs over the
-    six orderings of a triple).
+    Energy of triples from the factors of their pairs ij, ik and jk (see
+    :func:`pair_factors`): angular factor, ``sqrt(|c6 c6 c6|) / (r r r)**3``,
+    damping (with `s9`) and switch. Zero for a triple with a side beyond
+    the cutoff.
 
-    `vec_a` and `vec_b` are the vectors from ``i`` to its images, `atom_*`
-    the atoms they are images of, and `c6_*` and `radii_*` the C6 and the
-    radii of ``i`` with them. `c6` and `radii` are
-    the tables of the system.
+    Parameters
+    ----------
+    ij, ik, jk : PairFactors
+        The factors of the three pairs of each triple.
+    damping : ThreeBodyDamping
+        The damping, which gave the factors.
+    param : DampingParam
+        Damping parameters, read by `damping`.
+
+    Returns
+    -------
+    Tensor
+        Energy of each triple.
     """
-    vec_jk = vec_b.unsqueeze(0) - vec_a.unsqueeze(1)
+    s = (ij.u + jk.u - ik.u) * (ij.u - jk.u + ik.u) * (-ij.u + jk.u + ik.u)
+    angular = 0.375 * s / (ij.u * ik.u * jk.u) + 1.0
 
-    r2ij = vec_a.pow(2).sum(-1).unsqueeze(1)
-    r2ik = vec_b.pow(2).sum(-1).unsqueeze(0)
-    r2jk = vec_jk.pow(2).sum(-1)
-
-    # the pairs jk of the triples, ``(A, B)``
-    jk = (atom_a.unsqueeze(1), atom_b.unsqueeze(0))
-    c6_jk = c6[jk]
-
-    def sides(
-        of_a: Tensor, of_b: Tensor, table: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        return of_a.unsqueeze(1), of_b.unsqueeze(0), table[jk]
-
-    c9 = storch.safe_sqrt(
-        torch.abs(c6_a.unsqueeze(1) * c6_b.unsqueeze(0) * c6_jk)
+    products = tuple(
+        a * b * c for a, b, c in zip(ij.damping, ik.damping, jk.damping)
     )
-
-    # An image of an atom with itself at the zero shift is excluded by the
-    # caller for the legs from `i`, but two images may still coincide.
-    eps = torch.finfo(vec_a.dtype).eps
-    term = atm_term(
-        r2ij,
-        r2ik,
-        r2jk,
-        sides(radii_a.rdamp, radii_b.rdamp, radii.rdamp),
-        sides(radii_a.rvdw, radii_b.rvdw, radii.rvdw),
-        damping,
-        param,
-        cutoff,
-        width,
-        r2jk >= eps,
-    )
-
-    return torch.sum(term * c9) / 6.0
+    return angular * (ij.g * ik.g * jk.g) * damping(products, param)
 
 
-def dispersion_atm_sparse(
+def dispersion_atm(
     structure: Structure,
     c6: Tensor | AtomicC6,
     param: DampingParam,
-    nbl: NeighborList | TripleList,
+    tiles: Tiles,
     *,
     damping: ThreeBodyDamping = ZeroThreeBodyD3(),
     rvdw_table: Tensor | TableFunction | None = None,
     r4r2_table: Tensor | TableFunction | None = None,
     cutoff: float = defaults.D3_DISP3_CUTOFF,
     width: float = defaults.D3_DISP3_WIDTH,
-    max_triples: int = 2_000_000,
+    max_triples: int | None = None,
     checkpoint: bool = False,
 ) -> Tensor:
     """
-    Axilrod-Teller-Muto dispersion term over the triangles of a neighbour
-    list (see :class:`~tad_mctc.neighbor.triples.TripleList`), for a
-    molecule or a cell, in chunks of at most `max_triples` triples.
+    Axilrod-Teller-Muto dispersion term over the tiles of a molecule, a
+    batch or a cell (see :mod:`tad_dftd3.tiles`), in dense blocks of the
+    triangles of clusters of atoms.
 
-    The squared distance, C6 coefficient and radii of each pair of the list
-    are formed once; each triple looks up those of its three sides and is
-    dropped as a whole if one of them is beyond `cutoff`.
+    The factors of the energy of each pair of atoms of a tile are formed
+    once (see :func:`pair_factors`); a block of triangles takes those of its
+    three sides, and a triangle with a side beyond `cutoff` is dropped as a
+    whole. The time follows the number of triangles, which grows as the
+    sixth power of the cutoff per atom, so a smaller `cutoff` than the
+    default may be needed for large systems.
 
-    Memory follows the triangles of the list, which grow as the sixth power
-    of its ``cutoff + skin`` per atom, so a smaller `cutoff` than the
-    default is needed for large systems. The chunking bounds the forward
-    working set only: under autograd the intermediates of each chunk stay
-    alive until the backward pass, unless `checkpoint` recomputes them.
+    On a CUDA device, with Triton (the optional ``[cuda]`` extra), the
+    blocks are summed in Triton kernels, forward and backward, eagerly or
+    compiled (an operator opaque to ``torch.compile``, also with
+    ``fullgraph=True``), for the dampings of the native sum below. They
+    ignore `max_triples` and `checkpoint`. Wherever they cannot run (a CPU,
+    another damping, a ``torch.func`` transform such as ``vmap`` or
+    ``jacrev``, or without Triton), the same blocks are evaluated in
+    PyTorch, with any damping and to any order, in chunks of `max_triples`
+    triangles: under autograd, the intermediates of each chunk stay alive
+    until the backward pass, unless `checkpoint` recomputes them. A backward
+    pass with ``create_graph=True``, for a second derivative, runs no kernel
+    but differentiates those, and so does a derivative in forward mode
+    (``jacfwd``, ``jvp``, ``forward_ad``). Compiled, the transforms are seen
+    too, and go to the blocks.
+
+    Eagerly on a CPU, with the averaged zero damping
+    (:class:`~tad_dftd3.damping.ZeroThreeBodyD3` or
+    :class:`~tad_dftd3.damping.ZeroThreeBodyD4`) or a damping that is a
+    product over the pairs (:class:`~tad_dftd3.damping.ScreenedThreeBody`),
+    tad-mctc's optional native extension sums the triangles of a neighbour
+    list searched for here, if it is requested
+    (:func:`tad_mctc.neighbor.atm.atm_energy`), and `max_triples` does not
+    apply: it keeps nothing per triangle for the gradient, and of the pairs
+    only their factors, which it forms in chunks, again in the backward
+    pass. A second derivative goes through PyTorch and keeps the triangles'
+    intermediates. Not under `checkpoint`, which selects the blocks, nor
+    under ``vmap`` or another ``torch.func`` transform, nor
+    ``torch.compile``.
 
     Parameters
     ----------
@@ -511,21 +329,35 @@ def dispersion_atm_sparse(
         built, also not for the gradient.
     param : DampingParam
         DFT-D3 damping parameters, read by `damping`.
-    nbl : NeighborList | TripleList
-        Neighbour list of `structure`, built at least at `cutoff`, whose
-        triangles are built here, or its triangles, built beforehand. Only
-        those are fixed-shape, for ``torch.compile(fullgraph=True)`` and
-        ``vmap``.
-    damping, rvdw_table, r4r2_table, cutoff, width
-        See :func:`dispersion_atm`.
-    max_triples : int, optional
-        Upper bound on the triples evaluated at once in the forward pass;
-        the indices of all triangles of the list (six integers each) are
-        held for the whole call. Defaults to ``2_000_000``.
+    tiles : Tiles
+        The tiles of `structure`, built at least at `cutoff`, see
+        :class:`~tad_dftd3.tiles.Tiles`.
+    damping : ThreeBodyDamping, optional
+        The damping. Defaults to zero damping.
+    rvdw_table : Tensor | TableFunction | None, optional
+        Van der Waals radii per element pair, indexed by atomic numbers, of
+        shape ``(104, 104)``, or ``None`` for
+        :func:`tad_mctc.data.radii.VDW_PAIRWISE`.
+    r4r2_table : Tensor | TableFunction | None, optional
+        r⁴ over r² expectation values per element, of shape ``(119,)``, or
+        ``None`` for :func:`tad_dftd3.data.R4R2`. Both tables give the radii
+        of the pairs, see :func:`tad_dftd3.pairvalues.slot_values`.
+    cutoff : float, optional
+        Real-space cutoff, in Bohr. A triple is dropped as a whole if one of
+        its three distances is beyond it. Defaults to
+        :data:`tad_dftd3.defaults.D3_DISP3_CUTOFF`.
+    width : float, optional
+        Width of the smooth cutoff, in Bohr: a triple is scaled by the switch
+        of each of its three distances, see :mod:`tad_dftd3.cutoff`. Defaults
+        to zero, a hard cutoff.
+    max_triples : int | None, optional
+        The triangles of the blocks evaluated at once in PyTorch. Defaults
+        to :data:`tad_dftd3.defaults.MAX_TRIPLES_CPU` on a CPU and
+        :data:`tad_dftd3.defaults.MAX_TRIPLES_GPU` elsewhere.
     checkpoint : bool, optional
-        Recompute each chunk in the backward pass instead of keeping its
-        intermediates. Any derivative order, but not ``vmap``. Defaults to
-        ``False``.
+        Recompute each chunk of blocks in the backward pass instead of
+        keeping its intermediates. Any derivative order, but not ``vmap``.
+        Defaults to ``False``.
 
     Returns
     -------
@@ -535,110 +367,718 @@ def dispersion_atm_sparse(
     Raises
     ------
     ValueError
-        If the list does not match `structure` or does not cover `cutoff`.
+        If the tiles do not match `structure` or do not cover `cutoff`.
     """
-    if isinstance(nbl, TripleList):
-        triples = nbl
-        triples.check_compatible(structure, cutoff)
-    else:
-        nbl.check_compatible(structure, cutoff)
-        triples = TripleList.from_neighborlist(nbl, chunk_size=max_triples)
+    tiles.check_compatible(structure, cutoff)
+    term = (structure, c6, param, tiles, damping, rvdw_table, r4r2_table)
+    if not checkpoint:
+        native = _dispersion_atm_native(*term, cutoff, width)
+        if native is not None:
+            return native
+    if _in_kernels(structure, damping):
+        return _dispersion_atm_tiles(*term, cutoff, width)
+    return _dispersion_atm_blocks(*term, cutoff, width, max_triples, checkpoint)
 
+
+def _dispersion_atm_native(
+    structure: Structure,
+    c6: Tensor | AtomicC6,
+    param: DampingParam,
+    tiles: Tiles,
+    damping: ThreeBodyDamping,
+    rvdw_table: Tensor | TableFunction | None,
+    r4r2_table: Tensor | TableFunction | None,
+    cutoff: float,
+    width: float,
+) -> Tensor | None:
+    """
+    The ATM term of :func:`dispersion_atm` by tad-mctc's native sum, over
+    the triangles of a neighbour list at `cutoff`, searched for here, or
+    ``None`` where it does not run: eagerly on a CPU,
+    where it is requested, for a damping it evaluates
+    (:func:`_native_damping`).
+
+    Its factors are formed in chunks, and again in the backward pass
+    (:func:`_chunked`): what autograd keeps of them, several times the
+    factors themselves, is then never held for all pairs at once, and a
+    chunk's intermediates stay in the cache, which more than pays for
+    forming them twice.
+    """
+    form = _native_damping(damping)
     numbers, positions = structure.numbers, structure.positions
-    flat_positions = positions.reshape(-1, 3)
-    total_atoms = flat_positions.shape[0]
+    if form is None or not runs_natively(tiles.index, positions):
+        return None
 
-    # Of every slot of the list, once. No triple refers to a padded slot.
-    # The list's `int32` indices go through `gather_index`, as each chunk of
-    # the pair walk does: before PyTorch 2.8, the backward pass under
-    # `jacrev` and `vmap` needs `int64` ones. Here that is the whole list,
-    # whose values are all formed at once anyway.
-    pairs = triples.pairs
-    r2, c6_pairs, radii = slot_values(structure, c6, rvdw_table, r4r2_table)(
-        gather_index(pairs.idx_i), gather_index(pairs.idx_j), pairs.shift
-    )
+    triangles = Triangles.build(build_neighborlist(structure, cutoff))
+    pairs, slot = triangles.pairs, triangles.slot
+    assert pairs is not None, "the index of a neighbour list"
 
-    total = triples.idx_i.shape[0]
-    size = max(max_triples, 1)
-    if torch.compiler.is_compiling():
-        # The compiler fuses the kernel; a chunk loop would only unroll.
-        size = max(total, 1)
-
-    # At least one chunk, empty without triples, so that the energy is still
-    # part of the graph of the positions (with a zero gradient).
-    energy = flat_positions.new_zeros(total_atoms)
-    for start in range(0, max(total, 1), size):
-        rows = slice(start, start + size)
-        args = (
-            r2,
-            c6_pairs,
-            radii,
-            triples.side_ij[rows],
-            triples.side_jk[rows],
-            triples.side_ik[rows],
+    def entry_factors(
+        start: int, size: int, args: tuple[Any, ...]
+    ) -> tuple[Tensor, ...]:
+        structure, c6, param, rvdw_table, r4r2_table = args
+        index = slot.narrow(0, start, size)
+        slots = slot_values(structure, c6, rvdw_table, r4r2_table)(
+            gather_index(pairs.idx_i.index_select(0, index)),
+            gather_index(pairs.idx_j.index_select(0, index)),
+            pairs.shift.index_select(0, index),
+        )
+        u, g, (factor,) = pair_factors(
+            slots.distance_squared,
+            pairs.mask.index_select(0, index),
+            slots.c6,
+            slots.radii,
             damping,
             param,
             cutoff,
             width,
         )
-        if checkpoint:
-            share = _torch_checkpoint(
-                _triple_energy, *args, use_reentrant=False
-            )
-        else:
-            share = _triple_energy(*args)
+        return (u, g * factor) if form == "product" else (u, g, factor)
 
-        # Three scatters: one over a concatenation of the indices would keep
-        # another `3n` int64 tensor alive for backward.
-        energy = energy.index_add(0, gather_index(triples.idx_i[rows]), share)
-        energy = energy.index_add(0, gather_index(triples.idx_j[rows]), share)
-        energy = energy.index_add(0, gather_index(triples.idx_k[rows]), share)
+    # what the factors depend on, and are differentiated by
+    inputs = (structure, c6, param, rvdw_table, r4r2_table)
+    chunk = max(_ENTRY_CHUNK, numbers.numel())
+    factors = _chunked(entry_factors, slot.shape[0], chunk, inputs)
+    if form == "product":
+        u, g = factors
+        native = atm_energy(triangles, u, g)
+    else:
+        u, g, z = factors
+        native = atm_energy(triangles, u, g, (z, form))
+    if native is None:
+        return None
 
-    return energy.reshape(numbers.shape)
+    # Each atom gets a third of the energy of its triangles.
+    s9 = damping.value(param, "s9")
+    return (s9 / 3.0 * native).reshape(numbers.shape)
 
 
-def _triple_energy(
-    r2: Tensor,
-    c6: Tensor,
-    radii: PairRadii,
-    side_ij: Tensor,
-    side_jk: Tensor,
-    side_ik: Tensor,
+def _native_damping(
     damping: ThreeBodyDamping,
+) -> float | Literal["product"] | None:
+    """
+    How tad-mctc's native sum evaluates `damping` (see
+    :func:`tad_mctc.neighbor.atm.atm_energy`): the coefficient ``b`` of the
+    averaged zero damping, ``s9 / (1 + b Z)`` of the product ``Z`` of its
+    one factor, which is ``z``; ``"product"`` for the default ``s9 Z``,
+    whose factor is one of ``g``; ``None`` for any other damping.
+
+    Chosen by the ``__call__`` of the damping, not by its type: a subclass
+    that forms other factors (radii, exponent) or has another coefficient
+    is summed natively too, one that damps a triangle otherwise is not.
+    """
+    call = type(damping).__call__
+    if call is AveragedZeroThreeBody.__call__:
+        assert isinstance(damping, AveragedZeroThreeBody)
+        return damping.coefficient
+    if call is ThreeBodyDamping.__call__:
+        return "product"
+    return None
+
+
+def _in_kernels(structure: Structure, damping: ThreeBodyDamping) -> bool:
+    """
+    Whether the tiled term runs in the Triton kernels: on a CUDA device,
+    with Triton, for a damping of the native sum (:func:`_native_damping`,
+    the averaged zero damping and a product over the pairs), eagerly
+    or compiled, but not under a transform (:func:`_transformed`), for which
+    their operator has no rule. Elsewhere, the blocks in PyTorch evaluate it
+    (:func:`_dispersion_atm_blocks`).
+    """
+    if structure.positions.device.type != "cuda" or not _TRITON:
+        return False
+    return _native_damping(damping) is not None and not _transformed()
+
+
+def _transformed() -> bool:
+    """
+    Whether the term is evaluated under a ``torch.func`` transform
+    (``vmap``, ``grad``, ``jacrev``, ``jacfwd``, ``jvp``, ``hessian``) or in
+    forward mode (``forward_ad``), from PyTorch's private counters of their
+    levels, which ``torch.compile`` reads too, so also around a compiled
+    function. Through the kernels' operator, ``vmap`` would raise, and
+    forward mode would give a zero derivative without a word.
+    """
+    depth = torch._C._functorch.get_dynamic_layer_stack_depth()
+    return depth > 0 or forward_ad._current_level >= 0
+
+
+def _dispersion_atm_tiles(
+    structure: Structure,
+    c6: Tensor | AtomicC6,
     param: DampingParam,
+    tiles: Tiles,
+    damping: ThreeBodyDamping,
+    rvdw_table: Tensor | TableFunction | None,
+    r4r2_table: Tensor | TableFunction | None,
     cutoff: float,
     width: float,
 ) -> Tensor:
     """
-    A third of the ATM energy of each triple, which the caller adds to each
-    of its three atoms, from the squared distance `r2`, C6 coefficient `c6`
-    and `radii` of every slot of the list, and the slots of the sides.
+    The ATM term of :func:`dispersion_atm` over the blocks of `tiles`, in
+    Triton kernels.
 
-    Fixed-index-set tensor algebra, so it differentiates to any order.
+    The factors of every pair of atoms of a tile are formed here, with
+    autograd, in chunks of :data:`_TILE_CHUNK` tiles, again in the backward
+    pass: ``u = r**2``, ``g = sqrt(c6) / r**3`` (times the switch of the
+    smooth cutoff, zero beyond the cutoff) and ``z``, of which a triangle's
+    energy is ``s9 g g g / (1 + z z z)`` times its angular factor. For the
+    averaged zero damping ``s9 / (1 + b Z)``, ``z`` is its factor times
+    ``b**(1/3)``; for a damping that is a product over the pairs, its factor
+    is one of ``g``, and ``z`` is zero (see :func:`_native_damping`). The
+    kernels sum over the triangles and, in the backward pass, give the
+    derivative by the factors (the operator
+    :func:`~tad_dftd3._tiled_kernels.tiled_atm`); autograd does the rest,
+    through C6 and the coordination number to the positions, the lattice
+    and the parameters. Nothing per triangle is kept. Everything is in the
+    dtype of the positions. Compiled, the operator is opaque to the
+    compiler, and the factors are formed at once.
     """
+    from ._tiled_kernels import tiled_atm  # Triton is optional
 
-    def of(table: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        return (
-            table.index_select(0, side_ij),
-            table.index_select(0, side_ik),
-            table.index_select(0, side_jk),
+    numbers = structure.numbers
+    factors = _tile_factors(
+        structure,
+        c6,
+        param,
+        tiles,
+        damping,
+        rvdw_table,
+        r4r2_table,
+        cutoff,
+        width,
+        _TILE_CHUNK,
+    )
+    n_atom = numbers.numel()
+    energy = tiled_atm(
+        factors, tiles.clusters, tiles.index, n_atom, _TILE_CHUNK << 4
+    )
+    s9 = damping.value(param, "s9")
+    energy = energy[:n_atom] * (s9 / 3.0)
+    return energy.reshape(numbers.shape)
+
+
+class _KernelDamping(ThreeBodyDamping):
+    """The damping of the factors of the kernels of the tiled term,
+    ``1 / (1 + z z z)`` (see :func:`_folded`), without `s9`, which the
+    kernels leave out too."""
+
+    def __call__(
+        self, products: tuple[Tensor, ...], param: DampingParam
+    ) -> Tensor:
+        (product,) = products
+        return 1.0 / (1.0 + product)
+
+
+def _kernel_energy(
+    clusters: Tensor,
+    index: Triangles,
+    n_atom: int,
+    ut: Tensor,
+    gt: Tensor,
+    zt: Tensor,
+    us: Tensor,
+    gs: Tensor,
+    zs: Tensor,
+) -> Tensor:
+    """
+    The energies of the kernels of the tiled term, ``(n_atom + 1,)``
+    without ``s9 / 3``, from the same factors (of :func:`_tile_factors`),
+    in the blocks in PyTorch (:func:`_blocks_energy`): a derivative that is
+    differentiable again, for a backward pass with ``create_graph=True``.
+    """
+    tile = PairFactors(ut, gt, (zt,)).append_null()
+    own = PairFactors(us, gs, (zs,))
+    return _blocks_energy(
+        tile,
+        own,
+        clusters,
+        index,
+        n_atom,
+        _KernelDamping(),
+        DampingParam(),
+        None,
+        compact=True,
+        checkpoint=False,
+    )
+
+
+def _dispersion_atm_blocks(
+    structure: Structure,
+    c6: Tensor | AtomicC6,
+    param: DampingParam,
+    tiles: Tiles,
+    damping: ThreeBodyDamping,
+    rvdw_table: Tensor | TableFunction | None,
+    r4r2_table: Tensor | TableFunction | None,
+    cutoff: float,
+    width: float,
+    max_triples: int | None,
+    checkpoint: bool,
+) -> Tensor:
+    """
+    The ATM term of :func:`dispersion_atm` over the blocks of `tiles`, in
+    PyTorch: the term of the Triton kernels, for any damping and under any
+    transform, to any order of derivative.
+
+    The :class:`PairFactors` of every pair of atoms of a tile, and of every
+    cluster with itself, are formed once. A block of ``k x k x k``
+    triangles (``k = 8``) takes the factors of its three sides, and
+    :func:`atm_term` evaluates all its triangles at once, broadcast over
+    the block; a triangle with a pair beyond the cutoff or with padding has
+    ``g = 0``. Nothing is looked up per triangle, only per block. The blocks
+    are evaluated in chunks of `max_triples` triangles (by default
+    :data:`~tad_dftd3.defaults.MAX_TRIPLES_CPU` or
+    :data:`~tad_dftd3.defaults.MAX_TRIPLES_GPU`), each kept for the
+    backward pass unless `checkpoint` recomputes it. Also under
+    ``torch.compile``, which unrolls the chunks: in one, the compiler still
+    forms tensors of all triangles for the gradient (forces of 3000 atoms
+    run out of 12 GB), and larger chunks are not faster.
+    """
+    numbers = structure.numbers
+    n_atom = numbers.numel()
+    index = tiles.index
+
+    # the factors of the tiles and, last, of a null tile, the closing side
+    # of the candidates that are not triangles; then of the clusters
+    args = (structure, c6, param, rvdw_table, r4r2_table)
+    other = (damping, cutoff, width)
+    n_tile = index.centre.shape[0]
+    tile = _block_factors(
+        args, *_tile_pairs(tiles, n_atom, 0, n_tile), *other
+    ).append_null()
+    own = _block_factors(args, *_self_pairs(tiles, n_atom), *other)
+
+    compact = not torch.compiler.is_compiling() and not is_vmapped(index.first)
+    energy = _blocks_energy(
+        tile,
+        own,
+        tiles.clusters,
+        index,
+        n_atom,
+        damping,
+        param,
+        max_triples,
+        compact,
+        checkpoint,
+    )
+
+    # Each atom gets a third of the energy of its triangles.
+    return (energy[:n_atom] / 3.0).reshape(numbers.shape)
+
+
+def _blocks_energy(
+    tile: PairFactors,
+    own: PairFactors,
+    clusters: Tensor,
+    index: Triangles,
+    n_atom: int,
+    damping: ThreeBodyDamping,
+    param: DampingParam,
+    max_triples: int | None,
+    compact: bool,
+    checkpoint: bool,
+) -> Tensor:
+    """
+    The energies of the triangles of every atom, summed over the blocks of
+    the tiles of `clusters` and `index` in chunks of `max_triples`
+    triangles (see :func:`_blocks_chunk`; ``None`` for
+    :data:`~tad_dftd3.defaults.MAX_TRIPLES_CPU` on a CPU and
+    :data:`~tad_dftd3.defaults.MAX_TRIPLES_GPU` elsewhere),
+    ``(n_atom + 1,)`` (the last is padding), from the factors of the tiles
+    (`tile`, and last a null tile) and of the clusters with themselves
+    (`own`). Each chunk is kept for the backward pass unless `checkpoint`
+    recomputes it.
+    """
+    cpu = tile.u.device.type == "cpu"
+    lanes = 1 if cpu else _LANES_GPU
+
+    # whole blocks of k x k x k triangles, by default by the device
+    if max_triples is None:
+        max_triples = defaults.MAX_TRIPLES_CPU
+        if not cpu:
+            max_triples = defaults.MAX_TRIPLES_GPU
+    size = max(max_triples // clusters.shape[1] ** 3, 1)
+
+    # the four kinds of block (see `_blocks_chunk`) and how many of each
+    kinds = (
+        (1, index.capacity),
+        (2, index.centre.shape[0]),
+        (3, index.centre.shape[0]),
+        (4, clusters.shape[0]),
+    )
+    energy = tile.u.new_zeros(n_atom + 1)
+    for kind, n_block in kinds:
+        for start in range(0, n_block, size):
+            args = (
+                tile,
+                own,
+                clusters,
+                index,
+                kind,
+                start,
+                min(size, n_block - start),
+                n_atom,
+                damping,
+                param,
+                lanes,
+                compact,
+            )
+            if checkpoint:
+                chunk = _torch_checkpoint(
+                    _blocks_chunk, *args, use_reentrant=False
+                )
+            else:
+                chunk = _blocks_chunk(*args)
+            energy = energy + chunk
+
+    return energy
+
+
+def _blocks_chunk(
+    tile: PairFactors,
+    own: PairFactors,
+    clusters: Tensor,
+    index: Triangles,
+    kind: int,
+    start: int,
+    size: int,
+    n_atom: int,
+    damping: ThreeBodyDamping,
+    param: DampingParam,
+    lanes: int,
+    compact: bool,
+) -> Tensor:
+    """
+    The energies of the triangles of every atom in the blocks ``start`` to
+    ``start + size`` of one kind, ``(n_atom + 1,)`` (the last is padding),
+    from the factors of the tiles (`tile`, and last a null tile) and of the
+    clusters with themselves (`own`), summed over `lanes` copies (see
+    :data:`_LANES_GPU`).
+
+    The atoms ``p``, ``q`` and ``r`` of the triangles of a block lie in
+    clusters ``X``, ``Y`` and ``Z``, and its sides ``pq``, ``pr`` and ``qr``
+    are blocks of `tile` or `own`. A block is of one of four kinds:
+
+    1. Three clusters, a triangle of the clusters' graph (of the candidates
+       of the index, decoded here, so that a checkpoint keeps nothing of
+       them): every triangle of the block.
+    2. Tile ``(X, Z)``, with ``Y = X``: the triangles with ``p < q``.
+    3. Tile ``(X, Y)``, with ``Z = Y``: those with ``q < r``.
+    4. Cluster ``X`` alone: those with ``p < q < r``.
+
+    Every triangle of atoms lies in exactly one block.
+    """
+    k = clusters.shape[1]
+    sides: tuple[Tensor, Tensor, Tensor]
+    atoms: tuple[Tensor, Tensor, Tensor]
+    if kind == 1:
+        tri = index.chunk(start, size, compact=compact)
+        null = tile.u.shape[0] - 1
+        side_jk = torch.where(tri.valid, tri.side_jk, null)
+        sides = (tri.side_cj, tri.side_ck, side_jk)
+        atoms = (tri.idx_c, tri.idx_j, tri.idx_k)
+    elif kind in (2, 3):
+        t = torch.arange(start, start + size, device=clusters.device)
+        x = index.centre[start:][:size]
+        z = index.other[start:][:size]
+        sides = (x, t, t) if kind == 2 else (t, t, z)
+        atoms = (x, x, z) if kind == 2 else (x, z, z)
+    else:
+        x = torch.arange(start, start + size, device=clusters.device)
+        sides = atoms = (x, x, x)
+
+    # the factors of the sides, `(size, k, k)`, broadcast to the block
+    owners = (
+        own if kind in (2, 4) else tile,
+        own if kind == 4 else tile,
+        own if kind in (3, 4) else tile,
+    )
+    pq, pr, qr = (
+        _broadcast(f.take(gather_index(side)), dim)
+        for f, side, dim in zip(owners, sides, (3, 2, 1))
+    )
+    term = atm_term(pq, pr, qr, damping, param)
+
+    # the triangles of the block that are its own, where atoms share a
+    # cluster
+    i = torch.arange(k, device=clusters.device)
+    p, q, r = i[:, None, None], i[None, :, None], i[None, None, :]
+    if kind == 2:
+        term = term * (p < q)
+    elif kind == 3:
+        term = term * (q < r)
+    elif kind == 4:
+        term = term * ((p < q) & (q < r))
+
+    # block `b` adds to copy `b % lanes` of the energies
+    offset: Tensor | int = 0
+    if lanes > 1:
+        block = torch.arange(term.shape[0], device=term.device)
+        offset = (block % lanes * (n_atom + 1)).unsqueeze(-1)
+
+    energy = term.new_zeros(lanes * (n_atom + 1))
+    sums = (term.sum((2, 3)), term.sum((1, 3)), term.sum((1, 2)))
+    for atom_sum, cluster in zip(sums, atoms):
+        slot = clusters.index_select(0, cluster) + offset
+        energy = energy.index_add(
+            0, gather_index(slot.flatten()), atom_sum.flatten()
+        )
+    return energy.view(lanes, n_atom + 1).sum(0)
+
+
+def _broadcast(factors: PairFactors, dim: int) -> PairFactors:
+    """The factors of the sides of blocks, ``(n, k, k)``, with a new axis
+    `dim` of the block, ``(n, k, k, k)`` by broadcasting."""
+    return PairFactors(
+        factors.u.unsqueeze(dim),
+        factors.g.unsqueeze(dim),
+        tuple(f.unsqueeze(dim) for f in factors.damping),
+    )
+
+
+def _tile_factors(
+    structure: Structure,
+    c6: Tensor | AtomicC6,
+    param: DampingParam,
+    tiles: Tiles,
+    damping: ThreeBodyDamping,
+    rvdw_table: Tensor | TableFunction | None,
+    r4r2_table: Tensor | TableFunction | None,
+    cutoff: float,
+    width: float,
+    chunk: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """
+    The pair factors of :func:`_dispersion_atm_tiles`, ``(u, g, z)`` of every
+    tile, ``(n_tile, k, k)``, then of every cluster with itself,
+    ``(n_cluster, k, k)`` (``g`` zero on the diagonal), which the kernels
+    read. In torch, on any device: the tiles a chunk at a time, recomputed in
+    the backward pass; compiled, all at once, which the compiler fuses.
+    """
+    n_atom = structure.numbers.numel()
+    k = tiles.clusters.shape[1]
+    # what the factors depend on, and are differentiated by
+    args = (structure, c6, param, rvdw_table, r4r2_table)
+    other = (damping, cutoff, width)
+
+    def tile_factors(
+        start: int, size: int, args: tuple[Any, ...]
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        pairs = _tile_pairs(tiles, n_atom, start, size)
+        return _folded(_block_factors(args, *pairs, *other), damping)
+
+    def self_factors(*args: Any) -> tuple[Tensor, Tensor, Tensor]:
+        pairs = _self_pairs(tiles, n_atom)
+        return _folded(_block_factors(args, *pairs, *other), damping)
+
+    n_tile = tiles.index.centre.shape[0]
+    if torch.compiler.is_compiling():
+        return (*tile_factors(0, n_tile, args), *self_factors(*args))
+
+    if n_tile:
+        ut, gt, zt = _chunked(tile_factors, n_tile, chunk, args)
+    else:
+        ut = gt = zt = structure.positions.new_ones(0, k, k)
+    us, gs, zs = _torch_checkpoint(self_factors, *args, use_reentrant=False)
+    return ut, gt, zt, us, gs, zs
+
+
+def _chunked(
+    fn: Callable[[int, int, tuple[Any, ...]], tuple[Tensor, ...]],
+    n: int,
+    chunk: int,
+    args: tuple[Any, ...],
+) -> tuple[Tensor, ...]:
+    """
+    The outputs of ``fn(start, size, args)`` for the chunks of ``n`` rows,
+    concatenated, as by a checkpoint per chunk, but written into the
+    outputs directly: the rows are never held twice. Differentiable to any
+    order, eagerly (an ``autograd.Function`` without a rule for ``vmap``).
+    """
+    if n == 0:  # no chunk, but still part of the graph of `args`
+        return fn(0, 0, args)
+    leaves, spec = pytree.tree_flatten(args)
+
+    def call(start: int, flat: list[Any]) -> tuple[Tensor, ...]:
+        size = min(chunk, n - start)
+        return fn(start, size, tuple(pytree.tree_unflatten(flat, spec)))
+
+    return _Chunked.apply(call, n, chunk, *leaves)
+
+
+class _Chunked(torch.autograd.Function):
+    """The function of :func:`_chunked`: each chunk is formed without a
+    graph in the forward pass, and again, with one, in the backward pass,
+    which then runs back through it with its slice of the gradient (with a
+    graph of its own under ``create_graph=True``)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        call: Callable[[int, list[Any]], tuple[Tensor, ...]],
+        n: int,
+        chunk: int,
+        *leaves: Any,
+    ) -> tuple[Tensor, ...]:
+        outputs: list[Tensor] = []
+        with torch.no_grad():
+            for start in range(0, n, chunk):
+                parts = call(start, list(leaves))
+                if not outputs:
+                    outputs = [
+                        part.new_empty((n, *part.shape[1:])) for part in parts
+                    ]
+                for output, part in zip(outputs, parts):
+                    output[start : start + part.shape[0]] = part
+        tensors = [leaf for leaf in leaves if isinstance(leaf, Tensor)]
+        ctx.save_for_backward(*tensors)
+        ctx.slots = [isinstance(leaf, Tensor) for leaf in leaves]
+        ctx.others = [leaf for leaf in leaves if not isinstance(leaf, Tensor)]
+        ctx.call, ctx.n, ctx.chunk = call, n, chunk
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx: Any, *grads: Tensor) -> tuple[Tensor | None, ...]:
+        # Each chunk runs back to its own node of every input, so that an
+        # input gets the derivative by its own uses only, not also through
+        # another input formed from it (as the coefficients are from the
+        # positions), which autograd adds outside. For one derivative,
+        # detached copies; with `create_graph`, views of the inputs, so that
+        # the gradient is differentiable again: a second derivative keeps
+        # the graph of every chunk, as forming the outputs at once would.
+        create_graph = torch.is_grad_enabled()
+        tensors = iter(ctx.saved_tensors)
+        others = iter(ctx.others)
+        needs = ctx.needs_input_grad[3:]
+        leaves: list[Any] = []
+        for is_tensor, need in zip(ctx.slots, needs):
+            if not is_tensor:
+                leaves.append(next(others))
+            elif create_graph:
+                tensor = next(tensors)
+                leaves.append(tensor.view_as(tensor) if need else tensor)
+            else:
+                leaves.append(next(tensors).detach().requires_grad_(need))
+        inputs = [leaf for leaf, need in zip(leaves, needs) if need]
+
+        total: list[Tensor | None] = [None] * len(inputs)
+        with torch.enable_grad():
+            for start in range(0, ctx.n, ctx.chunk):
+                parts = ctx.call(start, leaves)
+                live = [
+                    (part, grad[start : start + part.shape[0]])
+                    for part, grad in zip(parts, grads)
+                    if part.requires_grad
+                ]
+                if not live:
+                    continue
+                got = torch.autograd.grad(
+                    [part for part, _ in live],
+                    inputs,
+                    [grad for _, grad in live],
+                    create_graph=create_graph,
+                    allow_unused=True,
+                )
+                total = [
+                    t if d is None else d if t is None else t + d
+                    for t, d in zip(total, got)
+                ]
+
+        result = iter(total)
+        return (None, None, None) + tuple(
+            next(result) if need else None for need in needs
         )
 
-    r2ij, r2ik, r2jk = of(r2)
-    term = atm_term(
-        r2ij,
-        r2ik,
-        r2jk,
-        of(radii.rdamp),
-        of(radii.rvdw),
+
+def _tile_pairs(
+    tiles: Tiles, n_atom: int, start: int, size: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """
+    The pairs of atoms of the tiles ``start`` to ``start + size``: the
+    atoms ``i`` and ``j``, the shift and whether the pair is real, broadcast
+    to ``(size, k, k)``.
+    """
+    a = tiles.clusters.index_select(0, tiles.index.centre[start:][:size])
+    b = tiles.clusters.index_select(0, tiles.index.other[start:][:size])
+    real = (a < n_atom).unsqueeze(2) & (b < n_atom).unsqueeze(1)
+    shift = tiles.shift[start:][:size, None, None, :]
+    return a.unsqueeze(2), b.unsqueeze(1), shift, real
+
+
+def _self_pairs(
+    tiles: Tiles, n_atom: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """
+    The pairs of atoms of every cluster with itself, as :func:`_tile_pairs`,
+    ``(n_cluster, k, k)``, not real on the diagonal.
+    """
+    clusters = tiles.clusters
+    k = clusters.shape[1]
+    eye = torch.eye(k, dtype=torch.bool, device=clusters.device)
+    real = clusters < n_atom
+    return (
+        clusters.unsqueeze(2),
+        clusters.unsqueeze(1),
+        tiles.shift.new_zeros(1, 1, 1, 3),
+        real.unsqueeze(2) & real.unsqueeze(1) & ~eye,
+    )
+
+
+def _block_factors(
+    args: tuple[Any, ...],
+    idx_i: Tensor,
+    idx_j: Tensor,
+    shift: Tensor,
+    real: Tensor,
+    damping: ThreeBodyDamping,
+    cutoff: float,
+    width: float,
+) -> PairFactors:
+    """
+    The :class:`PairFactors` of the pairs of atoms `idx_i` and `idx_j`
+    (broadcast against each other, with `shift` and `real`), of their
+    shape, ``g`` zero where not `real` or beyond `cutoff`. `args` are the
+    structure, C6, the parameters and the tables, the inputs the factors
+    are differentiated by.
+    """
+    structure, c6, param, rvdw_table, r4r2_table = args
+    idx_i, idx_j = torch.broadcast_tensors(idx_i, idx_j)
+    shape = idx_i.shape
+    slots = slot_values(structure, c6, rvdw_table, r4r2_table)(
+        idx_i.reshape(-1),
+        idx_j.reshape(-1),
+        shift.expand(*shape, 3).reshape(-1, 3),
+    )
+    factors = pair_factors(
+        slots.distance_squared,
+        real.reshape(-1),
+        slots.c6,
+        slots.radii,
         damping,
         param,
         cutoff,
         width,
     )
-    c6ij, c6ik, c6jk = of(c6)
-    c9 = storch.safe_sqrt(torch.abs(c6ij * c6ik * c6jk))
+    return PairFactors(
+        factors.u.reshape(shape),
+        factors.g.reshape(shape),
+        tuple(f.reshape(shape) for f in factors.damping),
+    )
 
-    # Each triple is listed once; the dense `/ 6.0` over its six
-    # permutations is the equal share of its three atoms.
-    return term * c9 / 3.0
+
+def _folded(
+    factors: PairFactors, damping: ThreeBodyDamping
+) -> tuple[Tensor, Tensor, Tensor]:
+    """
+    The factors ``u``, ``g`` and ``z`` of the kernels of
+    :func:`_dispersion_atm_tiles`, with the damping folded in: the
+    coefficient ``b`` of ``1 + b Z`` as ``1 + z z z``, or a product's factor
+    in ``g`` and no ``z`` (see :func:`_native_damping`).
+    """
+    u, g, (factor,) = factors
+    form = _native_damping(damping)
+    if form == "product":
+        return u, g * factor, torch.zeros_like(factor)
+    assert form is not None
+    return u, g, factor * math.copysign(abs(form) ** (1.0 / 3.0), form)

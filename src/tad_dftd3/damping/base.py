@@ -38,7 +38,6 @@ __all__ = [
     "Damping",
     "PairData",
     "ThreeBodyDamping",
-    "TripleData",
     "TwoBodyDamping",
     "pow6",
     "pow6_pow8",
@@ -48,10 +47,9 @@ __all__ = [
 
 class PairData(NamedTuple):
     """
-    What the two-body damping knows about the pairs it damps. Each entry is
-    broadcast against `distances`: the shape of `distances` for a molecule,
-    and with one more axis of the images for a cell, where the others have
-    a trailing axis of length one.
+    What a damping knows about the pairs it damps: the two-body damping
+    and, for the factors of each pair of a triple, the three-body damping.
+    Each entry is broadcast against `distances`.
     """
 
     distances: Tensor
@@ -76,56 +74,6 @@ class PairData(NamedTuple):
     """Damping radius of the pairs that the model supplies, like dftd's
     ``get_2b_rdamp``: ``sqrt(qq)`` in D3, as in D4. Read by the dampings
     ported from dftd, which scale it to ``a1 * rdamp + a2``."""
-
-
-class TripleData(NamedTuple):
-    """
-    What the three-body damping knows about the triples it damps, like the
-    arguments of dftd's ``get_3b_damp``. The entries broadcast against each
-    other but need not have the full shape of the triples (the dense
-    evaluation of a molecule passes ``(..., nat, nat, 1)``-like views), so a
-    damping must not assume a shape.
-
-    Every entry is finite and positive, also for triples that are dropped
-    and for padding atoms, which are masked by the caller afterwards: a
-    damping needs no masking of its own.
-
-    D3 supplies two radii per pair, and each damping reads the one it is
-    defined with: the van-der-Waals radii (`rvdw*`) for the zero damping of
-    s-dftd3, the damping radii of the model (`rdamp*`, ``sqrt(qq)`` as in D4)
-    for the dampings ported from dftd.
-    """
-
-    r: Tensor
-    """Product of the three distances of a triple."""
-
-    r2ij: Tensor
-    """Squared distance between atoms i and j."""
-
-    r2ik: Tensor
-    """Squared distance between atoms i and k."""
-
-    r2jk: Tensor
-    """Squared distance between atoms j and k."""
-
-    rdampij: Tensor
-    """Damping radius of the pair i, j that the model supplies, like dftd's
-    ``get_3b_rdamp``."""
-
-    rdampik: Tensor
-    """Damping radius of the pair i, k."""
-
-    rdampjk: Tensor
-    """Damping radius of the pair j, k."""
-
-    rvdwij: Tensor
-    """Van-der-Waals radius of the pair i, j."""
-
-    rvdwik: Tensor
-    """Van-der-Waals radius of the pair i, k."""
-
-    rvdwjk: Tensor
-    """Van-der-Waals radius of the pair j, k."""
 
 
 class _Damping:
@@ -227,23 +175,63 @@ class TwoBodyDamping(_Damping):
 
 class ThreeBodyDamping(_Damping):
     """
-    Damping of the three-body term. A subclass implements ``__call__``,
-    reading each parameter with :meth:`value`, and declares its `defaults`.
-    The geometry of the term is evaluated by the functions of
-    :mod:`tad_dftd3.threebody`, which call the damping for every triple.
+    Damping of the three-body term, separable over the three pairs of a
+    triple, like every three-body damping of dftd (its ``get_3b_damp``):
+    :meth:`factors` gives one or more factors of each pair, and
+    ``__call__`` the damping of a triple from their products over its three
+    pairs. A subclass implements both, reading each parameter with
+    :meth:`value`, and declares its `defaults`.
+
+    The three-body term of :mod:`tad_dftd3.threebody` forms the factors
+    once per pair of its list and only multiplies them per triple, which is
+    what makes it fast: the damping of a triple costs a product of each
+    factor and ``__call__``.
     """
 
-    def __call__(self, triples: TripleData, param: DampingParam) -> Tensor:
+    def factors(
+        self, pairs: PairData, param: DampingParam
+    ) -> tuple[Tensor, ...]:
         """
-        Damping factor of the triples, with the scaling `s9` of the term,
-        like ``d9`` of dftd: the energy of a triple is
-        ``-sqrt(|c6_ij c6_ik c6_jk|)`` times this and its angular factor,
-        a third of it for each atom, before the cutoff is applied.
+        The factors of the pairs, whose products over the three pairs of a
+        triple ``__call__`` takes.
 
         Parameters
         ----------
-        triples : TripleData
-            The triples.
+        pairs : PairData
+            The pairs, every entry finite and positive, also for pairs that
+            are dropped (beyond the cutoff), which are masked by the caller:
+            a damping needs no masking of its own.
+        param : DampingParam
+            Parameters.
+
+        Returns
+        -------
+        tuple[Tensor, ...]
+            One or more factors of each pair, finite, in the shape of the
+            pairs. For the default ``__call__``, the native three-body sum
+            takes the factor as one of ``g``, which it treats as zero only
+            for pairs that are dropped: it must not be zero for a pair that
+            is not, or its derivative there is lost.
+        """
+        raise NotImplementedError
+
+    def __call__(
+        self, products: tuple[Tensor, ...], param: DampingParam
+    ) -> Tensor:
+        """
+        Damping factor of triples, with the scaling `s9` of the term, like
+        ``d9`` of dftd: the energy of a triple is ``sqrt(|c6_ij c6_ik
+        c6_jk|)`` times this and its angular factor, a third of it for each
+        atom.
+
+        Defaults to ``s9`` times the product of the one factor of
+        :meth:`factors`, a damping that is the product of one of each pair.
+
+        Parameters
+        ----------
+        products : tuple[Tensor, ...]
+            The product over the three pairs of each triple of every factor
+            of :meth:`factors`, in its order.
         param : DampingParam
             Parameters.
 
@@ -252,7 +240,8 @@ class ThreeBodyDamping(_Damping):
         Tensor
             Value for each triple.
         """
-        raise NotImplementedError
+        (product,) = products
+        return self.value(param, "s9") * product
 
 
 @dataclass(frozen=True)

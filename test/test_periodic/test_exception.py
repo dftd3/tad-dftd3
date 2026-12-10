@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Invalid input for a periodic cell.
+Invalid input for a periodic cell: pairs that do not fit it, and the
+three-body term of a cell through every entry point.
 """
 
 from __future__ import annotations
@@ -21,15 +22,15 @@ from __future__ import annotations
 import pytest
 import torch
 from tad_mctc import Structure
-from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.typing import Tensor
 
 from tad_dftd3 import damping, dftd3, disp, threebody
 from tad_dftd3.cutoff import Cutoff
+from tad_dftd3.pairs import Pairs, Tiles
 
 from ..cells import cells, param
 from ..conftest import DEVICE
-from ..utils import c6_of, dense_from, shifts_of
+from ..utils import c6_of
 
 cutoff = Cutoff(cn=10.0, disp2=12.0)
 
@@ -41,70 +42,87 @@ lattice, periodic = cell.lattice, cell.periodic
 c6 = torch.ones(8, 8, dtype=torch.double, device=DEVICE)
 
 
-def test_shifts_without_lattice() -> None:
-    shifts = build_periodic_shifts(lattice, periodic, cutoff.disp2)
+@pytest.mark.parametrize("built_for", ["cell", "molecule"])
+def test_periodicity_must_match(built_for: str) -> None:
+    """Pairs of the cell for the molecule of its atoms, and the reverse."""
+    source, target = (cell, molecule)
+    if built_for == "molecule":
+        source, target = target, source
+    pairs = Pairs.build(source, cutoff, three_body=False)
 
     with pytest.raises(ValueError, match="lattice"):
-        dftd3(molecule, param, pairs=dense_from(shifts))
+        dftd3(target, param, pairs=pairs, cutoff=cutoff)
 
     with pytest.raises(ValueError, match="lattice"):
-        disp.dispersion2(molecule, param, c6, pairs=shifts)
+        disp.dispersion2(target, param, c6, pairs=pairs.disp2, cutoff=cutoff)
 
 
 def test_vmap_shared_lattice() -> None:
     """
     `vmap` over a batched `Structure` splits every field, so one `(3, 3)`
     lattice shared by the batch would reach each system as one row of it,
-    which fails rather than giving numbers.
+    which fails rather than giving numbers. The stacked pairs, with the
+    tiles of the three-body term, hold it per system.
     """
     batch = Structure(
         numbers=cell.numbers.expand(3, -1),
         positions=cell.positions.expand(3, -1, -1),
         lattice=lattice,
     )
-    shifts = build_periodic_shifts(lattice, periodic, cutoff.disp2)
+    cut = Cutoff(cn=cutoff.cn, disp2=cutoff.disp2, disp3=8.0)
+    p = {**param, "s9": 1.0}
+    pairs = Pairs.build_stacked(batch, cut)
+    assert pairs.disp3 is not None and pairs.disp3.build_lattice is not None
+    assert pairs.disp3.build_lattice.shape == (3, 3, 3)
 
-    def energy(structure: Structure) -> Tensor:
-        return dftd3(structure, param, pairs=dense_from(shifts), cutoff=cutoff)
+    def energy(structure: Structure, pairs: Pairs) -> Tensor:
+        return dftd3(structure, p, pairs=pairs, cutoff=cut)
 
-    with pytest.raises(IndexError):
-        torch.func.vmap(energy)(batch)
-
-    # also if only the lattice is stacked, but not the mask
-    with pytest.raises(IndexError):
-        torch.func.vmap(energy)(batch.replace(lattice=lattice.expand(3, 3, 3)))
+    with pytest.raises(RuntimeError, match="invalid for input of size 9"):
+        torch.func.vmap(energy)(batch, pairs)
 
     # stacked per system, it works, and agrees with the batched call
     stacked = batch.replace(
         lattice=lattice.expand(3, 3, 3), periodic=periodic.expand(3, 3)
     )
-    out = torch.func.vmap(energy)(stacked)
-    assert torch.allclose(out, energy(batch), atol=1e-12, rtol=0)
+    out = torch.func.vmap(energy)(stacked, pairs)
+    ref = dftd3(batch, p, cutoff=cut)
+    assert torch.allclose(out, ref, atol=1e-12, rtol=0)
 
 
-def test_shifts_too_short() -> None:
-    """A table built for a smaller cutoff would drop images."""
-    shifts = build_periodic_shifts(lattice, periodic, cutoff.cn)
+@pytest.mark.parametrize("term", ["disp2", "disp3"])
+def test_pairs_too_short(term: str) -> None:
+    """Lists built for a smaller cutoff would drop images, and so would the
+    tiles of the three-body term."""
+    cut = Cutoff(cn=10.0, disp2=12.0, disp3=8.0)
+    short = Cutoff(
+        cn=cut.cn,
+        disp2=cut.cn if term == "disp2" else cut.disp2,
+        disp3=cut.disp3 - 1.0 if term == "disp3" else cut.disp3,
+    )
+    pairs = Pairs.build(cell, short)
 
-    with pytest.raises(ValueError, match="cutoff"):
-        dftd3(cell, param, pairs=dense_from(shifts), cutoff=cutoff)
+    with pytest.raises(ValueError, match="smaller than the consumer"):
+        dftd3(cell, {**param, "s9": 1.0}, pairs=pairs, cutoff=cut)
 
 
-def test_shifts_for_a_larger_cell() -> None:
-    """A table built for a larger cell has too few image rings."""
-    shifts = build_periodic_shifts(2.0 * lattice, periodic, cutoff.disp2)
-    same = Cutoff(cn=cutoff.disp2, disp2=cutoff.disp2)
+def test_pairs_of_another_structure() -> None:
+    """Lists built for a structure of other atoms would index past them."""
+    other = cell.replace(
+        numbers=cell.numbers[:-1], positions=cell.positions[:-1]
+    )
+    pairs = Pairs.build(other, cutoff, three_body=False)
 
-    with pytest.raises(ValueError, match="image rings"):
-        dftd3(cell, param, pairs=dense_from(shifts), cutoff=same)
+    with pytest.raises(ValueError, match="built for atoms of shape"):
+        dftd3(cell, param, pairs=pairs, cutoff=cutoff)
 
 
-def test_shifts_missing_an_axis() -> None:
+def test_pairs_missing_an_axis() -> None:
     slab = torch.tensor([True, True, False], device=DEVICE)
-    shifts = build_periodic_shifts(lattice, slab, cutoff.disp2)
+    pairs = Pairs.build(cell.replace(periodic=slab), cutoff, three_body=False)
 
-    with pytest.raises(ValueError, match="periodic axis"):
-        dftd3(cell, param, pairs=dense_from(shifts), cutoff=cutoff)
+    with pytest.raises(ValueError, match="periodic axes"):
+        dftd3(cell, param, pairs=pairs, cutoff=cutoff)
 
 
 @pytest.mark.parametrize("s9", [1.0, torch.tensor(1.0, dtype=torch.double)])
@@ -118,18 +136,20 @@ def test_three_body_is_evaluated(s9: float | Tensor) -> None:
     assert not torch.allclose(energy, off, atol=1e-10, rtol=0)
 
     c6 = c6_of(cell, cut).dense()
-    shifts = shifts_of(cell, cut.disp3)
-    e3 = disp.dispersion3(cell, par, c6, pairs=shifts, cutoff=cut)
-    assert pytest.approx(e3.cpu(), abs=1e-12) == (energy - off).cpu()
-    assert (
-        pytest.approx(e3.cpu(), abs=1e-12)
-        == threebody.dispersion_atm_periodic(
-            cell, c6, damping.DampingParam(s9=s9), shifts, cutoff=cut.disp3
-        ).cpu()
+    tiles = Pairs.build(cell, cut).disp3
+    assert isinstance(tiles, Tiles)
+    e3 = disp.dispersion3(cell, par, c6, pairs=tiles, cutoff=cut)
+    torch.testing.assert_close((energy - off), e3, atol=1e-12, rtol=0.0)
+    torch.testing.assert_close(
+        threebody.dispersion_atm(
+            cell, c6, damping.DampingParam(s9=s9), tiles, cutoff=cut.disp3
+        ),
+        e3,
+        atol=1e-12,
+        rtol=0.0,
     )
-    assert (
-        pytest.approx(energy.cpu(), abs=1e-12)
-        == disp.dispersion(cell, par, c6, cutoff=cut).cpu()
+    torch.testing.assert_close(
+        disp.dispersion(cell, par, c6, cutoff=cut), energy, atol=1e-12, rtol=0.0
     )
 
 
@@ -146,5 +166,7 @@ def test_three_body_zero_tensor_with_grad() -> None:
 
     off = dftd3(cell, {**param, "s9": 0.0}, cutoff=cut)
     full = dftd3(cell, {**param, "s9": 1.0}, cutoff=cut)
-    assert pytest.approx(off.cpu(), abs=1e-12) == energy.detach().cpu()
-    assert pytest.approx(grad.item(), abs=1e-12) == (full - off).sum().item()
+    torch.testing.assert_close(energy.detach(), off, atol=1e-12, rtol=0.0)
+    torch.testing.assert_close(
+        (full - off).sum().item(), grad.item(), atol=1e-12, rtol=0.0
+    )

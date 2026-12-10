@@ -24,7 +24,7 @@ from tad_mctc import Structure
 from tad_mctc.typing import DD as DDict
 
 from tad_dftd3 import (
-    D3Model,
+    Cutoff,
     Damping,
     DampingParam,
     RationalTwoBody,
@@ -34,6 +34,7 @@ from tad_dftd3 import (
     disp,
 )
 from tad_dftd3.damping import as_damping_param
+from tad_dftd3.pairs import Pairs
 from tad_dftd3.param import get_functional_params
 
 from ..conftest import DEVICE
@@ -158,14 +159,18 @@ def test_tensor_s9_zero_derivative() -> None:
     (grad,) = torch.autograd.grad(energy, s9)
 
     c6 = c6_of(structure).dense()
-    e3 = disp.dispersion3(structure, param.replace(s9=1.0), c6).sum()
+    triangles = Pairs.build(structure, Cutoff()).disp3
+    assert triangles is not None
+    e3 = disp.dispersion3(
+        structure, param.replace(s9=1.0), c6, pairs=triangles
+    ).sum()
     assert e3 != 0.0
-    assert pytest.approx(e3.item(), abs=1e-14, rel=1e-12) == grad.item()
+    torch.testing.assert_close(grad.item(), e3.item(), atol=1e-14, rtol=1e-12)
 
     # no gradient needed: the term is there, and zero
     no_grad = dftd3(structure, param.replace(s9=torch.tensor(0.0, **DD)))
     no_atm = dftd3(structure, param.replace(s9=None))
-    assert pytest.approx(no_atm.cpu(), abs=1e-15) == no_grad.cpu()
+    torch.testing.assert_close(no_grad, no_atm, atol=1e-15, rtol=0.0)
 
 
 def test_vmap_over_s8() -> None:
@@ -173,13 +178,15 @@ def test_vmap_over_s8() -> None:
     param = DampingParam.from_functional("pbe", atm=False, **DD)
     s8 = torch.tensor([0.5, 0.9], **DD)
 
+    # built once: the structure is the same for every `s8`
+    pairs = Pairs.build(structure, Cutoff(), three_body=False)
     batched = torch.func.vmap(
-        lambda s: dftd3(structure, param.replace(s8=s)).sum()
+        lambda s: dftd3(structure, param.replace(s8=s), pairs=pairs).sum()
     )(s8)
     looped = torch.stack(
         [dftd3(structure, param.replace(s8=s)).sum() for s in s8]
     )
-    assert pytest.approx(looped.cpu()) == batched.cpu()
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=1e-6)
 
 
 def test_to_dtype() -> None:
